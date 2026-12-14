@@ -3,7 +3,11 @@ pub enum AppCommand {
     Region,
     FullScreen,
     Window,
+    Scroll,
+    RecordFull,
+    RecordRegion,
     RecordToggle,
+    CompactBar,
     Show,
     Quit,
 }
@@ -119,7 +123,11 @@ mod inner {
                     "region" => AppCommand::Region,
                     "full" => AppCommand::FullScreen,
                     "window" => AppCommand::Window,
+                    "scroll" => AppCommand::Scroll,
+                    "record_full" => AppCommand::RecordFull,
+                    "record_region" => AppCommand::RecordRegion,
                     "record" => AppCommand::RecordToggle,
+                    "compact" => AppCommand::CompactBar,
                     "quit" => AppCommand::Quit,
                     _ => AppCommand::Show,
                 });
@@ -141,14 +149,31 @@ mod inner {
 
     fn build_tray() -> Result<TrayIcon, String> {
         let menu = Menu::new();
-        let items = [
+        for (id, label) in [
             ("show", "Mở PhuDong Capture Studio"),
+            ("compact", "Thanh công cụ nổi phía trên"),
+        ] {
+            menu.append(&MenuItem::with_id(id, label, true, None))
+                .map_err(|e| e.to_string())?;
+        }
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
+        for (id, label) in [
             ("region", "Chụp vùng  (PrintScreen)"),
             ("full", "Chụp toàn màn hình  (Ctrl+PrintScreen)"),
             ("window", "Chụp cửa sổ  (Alt+PrintScreen)"),
+            ("scroll", "Chụp cuộn trang  (Beta)"),
+        ] {
+            menu.append(&MenuItem::with_id(id, label, true, None))
+                .map_err(|e| e.to_string())?;
+        }
+        menu.append(&PredefinedMenuItem::separator())
+            .map_err(|e| e.to_string())?;
+        for (id, label) in [
+            ("record_full", "Quay video toàn màn hình"),
+            ("record_region", "Quay video vùng chọn"),
             ("record", "Quay / dừng quay  (Shift+PrintScreen)"),
-        ];
-        for (id, label) in items {
+        ] {
             menu.append(&MenuItem::with_id(id, label, true, None))
                 .map_err(|e| e.to_string())?;
         }

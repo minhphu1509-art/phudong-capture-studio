@@ -152,6 +152,7 @@ pub struct CaptureApp {
     trim_gif_fps: u32,
     video_tool_busy: bool,
     compact_bar: bool,
+    app_icon: Option<TextureHandle>,
     quitting: bool,
     excluded_from_capture: bool,
 }
@@ -161,6 +162,9 @@ impl CaptureApp {
         install_fonts(&cc.egui_ctx);
         let settings = Settings::load();
         let frame_on_export = settings.frame_style != FrameStyle::None;
+        let app_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+            .ok()
+            .map(|img| load_texture(&cc.egui_ctx, "app-icon-thumb", &img.to_rgba8()));
         let (tx, rx) = channel();
         let mut app = Self {
             platform: Platform::new(),
@@ -223,6 +227,7 @@ impl CaptureApp {
             trim_gif_fps: 12,
             video_tool_busy: false,
             compact_bar: false,
+            app_icon,
             quitting: false,
             excluded_from_capture: false,
             settings,
@@ -374,6 +379,102 @@ impl CaptureApp {
         });
     }
 
+    fn render_thumbnail_popup(&mut self, ui: &mut egui::Ui, size: f32) -> egui::Response {
+        let ctx = ui.ctx().clone();
+        let tokens = self.tokens();
+        let resp = if let Some(tex) = self.app_icon.clone() {
+            ui.add(
+                egui::Image::new((tex.id(), Vec2::splat(size)))
+                    .corner_radius(CornerRadius::same(6))
+                    .sense(Sense::click_and_drag()),
+            )
+        } else {
+            ui.add(
+                egui::Button::new(RichText::new("PD").strong().color(tokens.text_on_primary))
+                    .fill(tokens.primary)
+                    .min_size(Vec2::splat(size)),
+            )
+        }
+        .on_hover_text("Chuột phải: chọn nhanh chế độ chụp màn hình & quay video");
+
+        resp.context_menu(|ui| {
+            ui.set_min_width(215.0);
+            ui.label(
+                RichText::new("CHỤP MÀN HÌNH")
+                    .size(11.0)
+                    .strong()
+                    .color(tokens.text_tertiary),
+            );
+            if ui.button("Chụp vùng tùy chọn  (PrtSc)").clicked() {
+                self.start_region(&ctx, OverlayPurpose::Screenshot);
+                ui.close();
+            }
+            if ui.button("Chụp toàn màn hình  (Ctrl+PrtSc)").clicked() {
+                self.capture_full(&ctx, false);
+                ui.close();
+            }
+            if ui.button("Chụp tất cả màn hình").clicked() {
+                self.capture_full(&ctx, true);
+                ui.close();
+            }
+            if ui.button("Chụp cửa sổ đang hoạt động").clicked() {
+                self.spawn_capture(
+                    &ctx,
+                    self.settings.delay_seconds,
+                    "Cửa sổ đang hoạt động",
+                    capture::capture_focused_window,
+                );
+                ui.close();
+            }
+            if ui.button("Chụp cuộn trang (Beta)").clicked() {
+                self.start_region(&ctx, OverlayPurpose::Scroll);
+                ui.close();
+            }
+
+            ui.separator();
+            ui.label(
+                RichText::new("QUAY VIDEO")
+                    .size(11.0)
+                    .strong()
+                    .color(tokens.text_tertiary),
+            );
+            if self.recorder.is_some() {
+                if ui.button("Dừng & Lưu video đang quay").clicked() {
+                    self.stop_recording(&ctx);
+                    ui.close();
+                }
+            } else {
+                if ui.button("Quay toàn màn hình").clicked() {
+                    self.record_source = RecordSource::FullScreen;
+                    self.start_record_source(&ctx);
+                    ui.close();
+                }
+                if ui.button("Quay vùng chọn").clicked() {
+                    self.record_source = RecordSource::Region;
+                    self.start_record_source(&ctx);
+                    ui.close();
+                }
+                if ui.button("Quay cửa sổ đã chọn").clicked() {
+                    self.record_source = RecordSource::Window;
+                    self.start_record_source(&ctx);
+                    ui.close();
+                }
+            }
+
+            ui.separator();
+            if self.compact_bar {
+                if ui.button("Mở rộng cửa sổ đầy đủ").clicked() {
+                    self.exit_compact_bar(&ctx);
+                    ui.close();
+                }
+            } else if ui.button("Thu gọn thành thanh nổi phía trên").clicked() {
+                self.enter_compact_bar(&ctx);
+                ui.close();
+            }
+        });
+        resp
+    }
+
     fn enter_compact_bar(&mut self, ctx: &egui::Context) {
         self.compact_bar = true;
         let bar_w = 780.0f32;
@@ -424,13 +525,17 @@ impl CaptureApp {
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    // Drag handle + brand dot
+                    // Thumbnail with right-click quick popup + drag handle
+                    let thumb_resp = self.render_thumbnail_popup(ui, 28.0);
+                    if thumb_resp.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
                     let drag_resp = ui.add(
                         egui::Label::new(
-                            RichText::new("⋮⋮ PhuDong")
-                                .size(13.5)
+                            RichText::new("⋮⋮")
+                                .size(14.0)
                                 .strong()
-                                .color(tokens.primary),
+                                .color(tokens.text_tertiary),
                         )
                         .sense(Sense::drag()),
                     );
@@ -874,6 +979,15 @@ impl CaptureApp {
                     capture::capture_focused_window,
                 );
             }
+            AppCommand::Scroll => self.start_region(ctx, OverlayPurpose::Scroll),
+            AppCommand::RecordFull => {
+                self.record_source = RecordSource::FullScreen;
+                self.start_record_source(ctx);
+            }
+            AppCommand::RecordRegion => {
+                self.record_source = RecordSource::Region;
+                self.start_record_source(ctx);
+            }
             AppCommand::RecordToggle => {
                 if self.recorder.is_some() {
                     self.stop_recording(ctx);
@@ -881,7 +995,13 @@ impl CaptureApp {
                     self.start_record_source(ctx);
                 }
             }
+            AppCommand::CompactBar => {
+                self.enter_compact_bar(ctx);
+            }
             AppCommand::Show => {
+                if self.compact_bar {
+                    self.exit_compact_bar(ctx);
+                }
                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
@@ -3328,6 +3448,7 @@ impl eframe::App for CaptureApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    self.render_thumbnail_popup(ui, 26.0);
                     ui.label(
                         RichText::new("PhuDong Capture Studio")
                             .size(18.0)
