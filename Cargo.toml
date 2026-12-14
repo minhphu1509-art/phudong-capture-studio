@@ -1,0 +1,55 @@
+[package]
+name = "phudong-capture-studio"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "PhuDong Capture Studio - native Rust screenshot and screen recorder for Windows 10/11"
+license = "LicenseRef-Proprietary"
+default-run = "PhuDongCaptureStudio"
+
+[[bin]]
+name = "PhuDongCaptureStudio"
+path = "src/main.rs"
+
+[lib]
+name = "phudong_capture_studio"
+path = "src/lib.rs"
+
+[dependencies]
+ab_glyph = "0.2"
+anyhow = "1.0"
+arboard = { version = "3.7", features = ["image-data"] }
+auto-launch = "0.6"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6.0"
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11"] }
+egui = "0.38"
+enigo = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+open = "5.4"
+raw-window-handle = "0.6"
+rfd = "0.18"
+rqrr = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+xcap = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+global-hotkey = "0.11"
+xcap = { version = "0.10", features = ["wgc"] }
+tray-icon = { version = "0.28", default-features = false }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = "symbols"
