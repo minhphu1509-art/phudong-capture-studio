@@ -10,7 +10,8 @@ fn main() {
             "FileDescription",
             "Screenshot and screen recorder by PhuDong AI",
         );
-        res.set("CompanyName", "PhuDong AI");
+        res.set("CompanyName", "PhuDong AI - 0766771509");
+        res.set("LegalCopyright", "Copyright © PhuDong AI - 0766771509");
         if let Err(e) = res.compile() {
             eprintln!("warning: Windows resource compile failed: {e}");
         }

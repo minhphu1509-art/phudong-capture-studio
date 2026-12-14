@@ -51,6 +51,9 @@ pub struct RecorderHandle {
     paused: Arc<AtomicBool>,
     supports_pause: bool,
     pub stats: Arc<Mutex<RecordStats>>,
+    pub live_webcam: Arc<Mutex<Option<RgbaImage>>>,
+    pub has_webcam: bool,
+    laser_enabled: Arc<AtomicBool>,
     pub output: PathBuf,
     started: Instant,
     paused_total: Arc<Mutex<Duration>>,
@@ -69,6 +72,12 @@ impl RecorderHandle {
     }
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+    pub fn is_laser_enabled(&self) -> bool {
+        self.laser_enabled.load(Ordering::Relaxed)
+    }
+    pub fn toggle_laser(&self) {
+        self.laser_enabled.fetch_xor(true, Ordering::Relaxed);
     }
     pub fn toggle_pause(&mut self) {
         if !self.supports_pause() {
@@ -357,6 +366,176 @@ fn draw_click_ripple(
                 raw[idx + 1] = (color[1] as f32 * ring + raw[idx + 1] as f32 * inv).round() as u8;
                 raw[idx + 2] = (color[2] as f32 * ring + raw[idx + 2] as f32 * inv).round() as u8;
                 raw[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+fn draw_laser_trail(raw: &mut [u8], width: u32, height: u32, points: &[(f32, f32, f32)]) {
+    if width == 0 || height == 0 || points.is_empty() || raw.len() < (width as usize * height as usize * 4) {
+        return;
+    }
+    let w_max = width as i32 - 1;
+    let h_max = height as i32 - 1;
+    let blend_px = |raw: &mut [u8], idx: usize, col: [f32; 3], alpha: f32| {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.005 {
+            return;
+        }
+        let inv = 1.0 - a;
+        raw[idx] = (col[0] * a + raw[idx] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        raw[idx + 1] = (col[1] * a + raw[idx + 1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        raw[idx + 2] = (col[2] * a + raw[idx + 2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        raw[idx + 3] = 255;
+    };
+
+    for seg in points.windows(2) {
+        let (x0, y0, l0) = seg[0];
+        let (x1, y1, l1) = seg[1];
+        let max_life = l0.max(l1);
+        if max_life <= 0.01 {
+            continue;
+        }
+        let outer_pad = (4.0 + 9.0 * max_life).ceil() as i32;
+        let bx0 = (x0.min(x1).floor() as i32 - outer_pad).max(0);
+        let by0 = (y0.min(y1).floor() as i32 - outer_pad).max(0);
+        let bx1 = (x0.max(x1).ceil() as i32 + outer_pad).min(w_max);
+        let by1 = (y0.max(y1).ceil() as i32 + outer_pad).min(h_max);
+        if bx0 > bx1 || by0 > by1 {
+            continue;
+        }
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+        for y in by0..=by1 {
+            let py = y as f32;
+            let row = (y as u32 * width) as usize;
+            for x in bx0..=bx1 {
+                let px = x as f32;
+                let t = if len_sq > 1e-4 {
+                    (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = x0 + dx * t;
+                let cy = y0 + dy * t;
+                let dist = ((px - cx) * (px - cx) + (py - cy) * (py - cy)).sqrt();
+                let life = (l0 + (l1 - l0) * t).clamp(0.0, 1.0);
+                let core_r = 2.0 + 2.8 * life;
+                let outer_r = core_r + 7.0 * life;
+                if dist >= outer_r {
+                    continue;
+                }
+                let idx = (row + x as usize) * 4;
+                if dist < core_r {
+                    let core_cov = (1.0 - dist / core_r).clamp(0.0, 1.0);
+                    let r = 255.0;
+                    let g = 75.0 + 160.0 * core_cov;
+                    let b = 25.0 + 145.0 * core_cov;
+                    blend_px(raw, idx, [r, g, b], life * 0.92);
+                } else {
+                    let g_t = ((outer_r - dist) / (outer_r - core_r)).clamp(0.0, 1.0);
+                    let alpha = g_t * g_t * life * 0.65;
+                    blend_px(raw, idx, [255.0, 48.0, 24.0], alpha);
+                }
+            }
+        }
+    }
+
+    if let Some(&(hx, hy, hlife)) = points.last()
+        && hlife > 0.01
+    {
+        let outer_r = 4.5 + 8.5 * hlife;
+        let core_r = 2.8 + 2.6 * hlife;
+        let pad = outer_r.ceil() as i32 + 1;
+        let bx0 = (hx.floor() as i32 - pad).max(0);
+        let by0 = (hy.floor() as i32 - pad).max(0);
+        let bx1 = (hx.ceil() as i32 + pad).min(w_max);
+        let by1 = (hy.ceil() as i32 + pad).min(h_max);
+        for y in by0..=by1 {
+            let dy = y as f32 - hy;
+            let row = (y as u32 * width) as usize;
+            for x in bx0..=bx1 {
+                let dx = x as f32 - hx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= outer_r {
+                    continue;
+                }
+                let idx = (row + x as usize) * 4;
+                if dist < core_r {
+                    let core_cov = (1.0 - dist / core_r).clamp(0.0, 1.0);
+                    blend_px(
+                        raw,
+                        idx,
+                        [255.0, 110.0 + 145.0 * core_cov, 45.0 + 195.0 * core_cov],
+                        hlife * 0.95,
+                    );
+                } else {
+                    let g_t = ((outer_r - dist) / (outer_r - core_r)).clamp(0.0, 1.0);
+                    blend_px(raw, idx, [255.0, 42.0, 20.0], g_t * g_t * hlife * 0.72);
+                }
+            }
+        }
+    }
+}
+
+fn composite_webcam(
+    raw: &mut [u8],
+    width: u32,
+    height: u32,
+    cam: &RgbaImage,
+    position: WebcamPosition,
+) {
+    if width == 0 || height == 0 || raw.len() < (width as usize * height as usize * 4) {
+        return;
+    }
+    let cw = cam.width() as i32;
+    let ch = cam.height() as i32;
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let margin = 24i32;
+    let (ox, oy) = match position {
+        WebcamPosition::TopLeft => (margin, margin),
+        WebcamPosition::TopRight => (width as i32 - cw - margin, margin),
+        WebcamPosition::BottomLeft => (margin, height as i32 - ch - margin),
+        WebcamPosition::BottomRight => (width as i32 - cw - margin, height as i32 - ch - margin),
+    };
+    let sx0 = (-ox).max(0);
+    let sy0 = (-oy).max(0);
+    let sx1 = (width as i32 - ox).min(cw);
+    let sy1 = (height as i32 - oy).min(ch);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return;
+    }
+    let cam_raw = cam.as_raw();
+    let cam_stride = cam.width() as usize * 4;
+    let dst_stride = width as usize * 4;
+    for sy in sy0..sy1 {
+        let dy = (oy + sy) as usize;
+        let src_row = (sy as usize) * cam_stride;
+        let dst_row = dy * dst_stride;
+        for sx in sx0..sx1 {
+            let si = src_row + (sx as usize) * 4;
+            let a = cam_raw[si + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let dx = (ox + sx) as usize;
+            let di = dst_row + dx * 4;
+            if a == 255 {
+                raw[di] = cam_raw[si];
+                raw[di + 1] = cam_raw[si + 1];
+                raw[di + 2] = cam_raw[si + 2];
+                raw[di + 3] = 255;
+            } else {
+                let inv = 255 - a;
+                raw[di] = ((cam_raw[si] as u32 * a + raw[di] as u32 * inv + 127) / 255) as u8;
+                raw[di + 1] =
+                    ((cam_raw[si + 1] as u32 * a + raw[di + 1] as u32 * inv + 127) / 255) as u8;
+                raw[di + 2] =
+                    ((cam_raw[si + 2] as u32 * a + raw[di + 2] as u32 * inv + 127) / 255) as u8;
+                raw[di + 3] = 255;
             }
         }
     }
@@ -861,11 +1040,21 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
     let paused = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Mutex::new(RecordStats::default()));
     let paused_total = Arc::new(Mutex::new(Duration::ZERO));
-    let (stop2, paused2, stats2, paused_total2) = (
+    let live_webcam: Arc<Mutex<Option<RgbaImage>>> = Arc::new(Mutex::new(None));
+    let laser_enabled = Arc::new(AtomicBool::new(false));
+    let has_webcam = !cfg.webcam_only
+        && cfg
+            .webcam_device
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+    let (stop2, paused2, stats2, paused_total2, live_webcam2, laser_enabled2) = (
         stop.clone(),
         paused.clone(),
         stats.clone(),
         paused_total.clone(),
+        live_webcam.clone(),
+        laser_enabled.clone(),
     );
     let output = cfg.output.clone();
     let supports_pause = config_supports_pause(&cfg);
@@ -873,7 +1062,16 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
         if cfg.webcam_only {
             record_webcam_only_loop(cfg, ffmpeg, stop2, stats2)
         } else {
-            record_loop(cfg, ffmpeg, stop2, paused2, stats2, paused_total2)
+            record_loop(
+                cfg,
+                ffmpeg,
+                stop2,
+                paused2,
+                stats2,
+                paused_total2,
+                live_webcam2,
+                laser_enabled2,
+            )
         }
     });
     Ok(RecorderHandle {
@@ -881,6 +1079,9 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
         paused,
         supports_pause,
         stats,
+        live_webcam,
+        has_webcam,
+        laser_enabled,
         output,
         started: Instant::now(),
         paused_total,
@@ -896,6 +1097,7 @@ fn config_supports_pause(cfg: &RecordConfig) -> bool {
         && cfg.webcam_device.is_none()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_loop(
     cfg: RecordConfig,
     ffmpeg: PathBuf,
@@ -903,6 +1105,8 @@ fn record_loop(
     paused: Arc<AtomicBool>,
     stats: Arc<Mutex<RecordStats>>,
     paused_total: Arc<Mutex<Duration>>,
+    live_webcam: Arc<Mutex<Option<RgbaImage>>>,
+    laser_enabled: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
     #[cfg(target_os = "windows")]
     let _timer_guard = TimerResolutionGuard::new();
@@ -931,6 +1135,7 @@ fn record_loop(
         .video_recorder()
         .context("Không tạo được bộ quay màn hình")?;
     recorder.start().context("Không bắt đầu quay được")?;
+    let mut webcam_handle: Option<WebcamPreviewHandle> = None;
 
     let result = (|| -> Result<PathBuf> {
         // Wait briefly for the first xcap frame; if the desktop is completely static,
@@ -981,7 +1186,27 @@ fn record_loop(
             s.width = width;
             s.height = height;
         }
-        let mut child = spawn_ffmpeg(&ffmpeg, &cfg, width, height)?;
+        if let Some(dev) = cfg
+            .webcam_device
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ffmpeg_str = ffmpeg.to_string_lossy();
+            let cam_size = cfg.webcam_width.clamp(160, 480);
+            webcam_handle = Some(WebcamPreviewHandle::start_with_size(
+                &ffmpeg_str,
+                dev.to_string(),
+                cfg.webcam_mirror,
+                cfg.webcam_round,
+                cfg.webcam_border,
+                cam_size,
+                Some(live_webcam.clone()),
+            )?);
+        }
+        let mut ffmpeg_cfg = cfg.clone();
+        ffmpeg_cfg.webcam_device = None;
+        let mut child = spawn_ffmpeg(&ffmpeg, &ffmpeg_cfg, width, height)?;
         let mut stdin = child.stdin.take().context("FFmpeg stdin không khả dụng")?;
         // Drain stderr concurrently so FFmpeg can never deadlock on a full stderr pipe.
         let stderr_handle = child.stderr.take().map(|mut stderr| {
@@ -1008,12 +1233,7 @@ fn record_loop(
         });
 
         let frame_duration = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
-        let need_pointer = cfg.cursor_highlight || cfg.click_ripple || cfg.auto_zoom;
-        let mut enigo = if need_pointer {
-            enigo::Enigo::new(&enigo::Settings::default()).ok()
-        } else {
-            None
-        };
+        let mut enigo = enigo::Enigo::new(&enigo::Settings::default()).ok();
         let region_offset = cfg
             .region
             .map(|r| (r.x as i32, r.y as i32))
@@ -1022,6 +1242,7 @@ fn record_loop(
         let mut pause_begin: Option<Instant> = None;
         let mut prev_buttons = (false, false);
         let mut ripples: Vec<(i32, i32, Instant, [u8; 3])> = Vec::new();
+        let mut laser_points: Vec<(i32, i32, Instant)> = Vec::new();
         let mut hud_key: Option<(String, Instant)> = None;
         let mut cur_zoom = 1.0f32;
         let mut zoom_cx = width as f32 * 0.5;
@@ -1071,10 +1292,14 @@ fn record_loop(
                     Err(_) => break,
                 }
             }
+            let laser_on = laser_enabled.load(Ordering::Relaxed);
             let needs_overlay = cfg.cursor_highlight
                 || cfg.click_ripple
                 || cfg.keystroke_hud
-                || cfg.auto_zoom;
+                || cfg.auto_zoom
+                || laser_on
+                || !laser_points.is_empty()
+                || webcam_handle.is_some();
             let mut out_buf = rx_recycle
                 .try_recv()
                 .unwrap_or_else(|_| Vec::with_capacity(latest.len()));
@@ -1176,6 +1401,33 @@ fn record_loop(
                         hud_key = None;
                     }
                 }
+                {
+                    let now = Instant::now();
+                    laser_points.retain(|(_, _, t)| now.duration_since(*t).as_secs_f32() < 0.45);
+                    if laser_on
+                        && let Some((cx, cy)) = cursor_pos
+                    {
+                        laser_points.push((cx, cy, now));
+                    }
+                    if !laser_points.is_empty() {
+                        let mapped: Vec<(f32, f32, f32)> = laser_points
+                            .iter()
+                            .map(|&(px, py, t)| {
+                                let (mx, my) = map_pt(px, py);
+                                let age = now.duration_since(t).as_secs_f32();
+                                let life = (1.0 - age / 0.45).clamp(0.0, 1.0);
+                                (mx as f32, my as f32, life)
+                            })
+                            .collect();
+                        draw_laser_trail(&mut out_buf, width, height, &mapped);
+                    }
+                }
+                if webcam_handle.is_some()
+                    && let Ok(guard) = live_webcam.lock()
+                    && let Some(ref cam_img) = *guard
+                {
+                    composite_webcam(&mut out_buf, width, height, cam_img, cfg.webcam_position);
+                }
             } else {
                 out_buf.clear();
                 out_buf.extend_from_slice(&latest);
@@ -1221,6 +1473,9 @@ fn record_loop(
         }
         Ok(cfg.output.clone())
     })();
+    if let Some(wh) = webcam_handle.take() {
+        wh.stop();
+    }
     let _ = recorder.stop();
     result
 }
@@ -1355,14 +1610,27 @@ impl WebcamPreviewHandle {
         round: bool,
         border: bool,
     ) -> Result<Self> {
+        Self::start_with_size(ffmpeg_configured, device, mirror, round, border, 260, None)
+    }
+
+    pub fn start_with_size(
+        ffmpeg_configured: &str,
+        device: String,
+        mirror: bool,
+        round: bool,
+        border: bool,
+        size: u32,
+        shared_latest: Option<Arc<Mutex<Option<RgbaImage>>>>,
+    ) -> Result<Self> {
         let ffmpeg = find_ffmpeg(ffmpeg_configured).context("Chưa tìm thấy FFmpeg để xem trước Webcam")?;
         let device = device.trim().to_string();
         if device.is_empty() {
             bail!("Chưa chọn thiết bị Webcam");
         }
+        let size = size.clamp(160, 480);
         let stop = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let latest = Arc::new(Mutex::new(None));
+        let latest = shared_latest.unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let error = Arc::new(Mutex::new(None));
         let (stop2, child2, latest2, error2) = (
             stop.clone(),
@@ -1371,7 +1639,6 @@ impl WebcamPreviewHandle {
             error.clone(),
         );
         let thread = std::thread::spawn(move || {
-            let size = 260u32;
             let flip = if mirror { "hflip," } else { "" };
             let vf = format!(
                 "{flip}scale={size}:{size}:force_original_aspect_ratio=increase:flags=bilinear,crop={size}:{size}"
@@ -1692,6 +1959,9 @@ mod tests {
             paused: Arc::new(AtomicBool::new(false)),
             supports_pause: false,
             stats: Arc::new(Mutex::new(RecordStats::default())),
+            live_webcam: Arc::new(Mutex::new(None)),
+            has_webcam: false,
+            laser_enabled: Arc::new(AtomicBool::new(false)),
             output: PathBuf::from("out.mp4"),
             started: Instant::now(),
             paused_total: Arc::new(Mutex::new(Duration::ZERO)),
@@ -1701,6 +1971,12 @@ mod tests {
         assert!(!handle.supports_pause());
         handle.toggle_pause();
         assert!(!handle.is_paused());
+
+        assert!(!handle.is_laser_enabled());
+        handle.toggle_laser();
+        assert!(handle.is_laser_enabled());
+        handle.toggle_laser();
+        assert!(!handle.is_laser_enabled());
 
         handle.supports_pause = true;
         handle.toggle_pause();
@@ -1732,6 +2008,58 @@ mod tests {
             assert_eq!(args.iter().filter(|a| *a == "-deadline").count(), 1);
             assert!(args.windows(2).any(|w| w == ["-deadline", "realtime"]));
         }
+    }
+
+    #[test]
+    fn composite_webcam_blends_into_corner() {
+        let width = 120u32;
+        let height = 100u32;
+        let mut frame = vec![0u8; (width * height * 4) as usize];
+        for px in frame.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 40, 60, 255]);
+        }
+        let mut cam = RgbaImage::from_pixel(30, 30, image::Rgba([200, 100, 50, 128]));
+        cam.put_pixel(0, 0, image::Rgba([255, 0, 0, 0]));
+        cam.put_pixel(1, 0, image::Rgba([255, 255, 255, 255]));
+
+        // BottomRight: ox = 120 - 30 - 24 = 66, oy = 100 - 30 - 24 = 46
+        composite_webcam(&mut frame, width, height, &cam, WebcamPosition::BottomRight);
+
+        // Transparent cam pixel (0,0) -> (66,46) leaves background untouched.
+        let idx_trans = ((46 * width + 66) * 4) as usize;
+        assert_eq!(&frame[idx_trans..idx_trans + 4], &[20, 40, 60, 255]);
+
+        // Opaque cam pixel (1,0) -> (67,46) overwrites background.
+        let idx_opaque = ((46 * width + 67) * 4) as usize;
+        assert_eq!(&frame[idx_opaque..idx_opaque + 4], &[255, 255, 255, 255]);
+
+        // Semi-transparent cam pixel (5,5) -> (71,51) alpha-blends cleanly.
+        let idx_blend = ((51 * width + 71) * 4) as usize;
+        assert!(frame[idx_blend] > 100 && frame[idx_blend] < 130);
+        assert_eq!(frame[idx_blend + 3], 255);
+
+        // Oversized cam on tiny frame must clip cleanly without out-of-bounds panics.
+        let mut tiny = vec![10u8; (16 * 16 * 4) as usize];
+        for pos in [
+            WebcamPosition::TopLeft,
+            WebcamPosition::TopRight,
+            WebcamPosition::BottomLeft,
+            WebcamPosition::BottomRight,
+        ] {
+            composite_webcam(&mut tiny, 16, 16, &cam, pos);
+        }
+    }
+
+    #[test]
+    fn draw_laser_trail_renders_glow_safely() {
+        let w = 80u32;
+        let h = 60u32;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        let pts = vec![(-10.0, 10.0, 0.2), (20.0, 20.0, 0.6), (40.0, 30.0, 1.0), (100.0, 70.0, 0.9)];
+        draw_laser_trail(&mut frame, w, h, &pts);
+        let idx = ((30 * w + 40) * 4) as usize;
+        assert!(frame[idx] > 180, "expected bright red/orange laser core");
+        assert_eq!(frame[idx + 3], 255);
     }
 
     #[test]

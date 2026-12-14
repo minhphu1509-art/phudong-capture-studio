@@ -1,6 +1,7 @@
 use crate::geometry::Rect;
 use anyhow::{Context, Result, bail};
 use image::{RgbaImage, imageops};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -255,44 +256,95 @@ pub fn capture_focused_window() -> Result<RgbaImage> {
     capture_window_by_id(info.id)
 }
 
-/// Find the vertical overlap between the bottom of `prev` and top of `next`.
-/// Returns how many new rows `next` contributes.
-pub fn scroll_new_rows(prev: &RgbaImage, next: &RgbaImage) -> usize {
-    if prev.width() != next.width() || prev.height() == 0 || next.height() == 0 {
-        return next.height() as usize;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollMatch {
+    sticky_top: usize,
+    sticky_bottom: usize,
+    /// Number of new content rows in `next` (excluding `sticky_top` and `sticky_bottom`).
+    new_rows: usize,
+}
+
+fn sample_cols(width: usize) -> Vec<usize> {
+    (0..width).step_by((width / 64).max(1)).collect()
+}
+
+fn row_diff_cols(a: &RgbaImage, ay: usize, b: &RgbaImage, by: usize, cols: &[usize]) -> u32 {
+    cols.iter()
+        .map(|&x| {
+            let pa = a.get_pixel(x as u32, ay as u32);
+            let pb = b.get_pixel(x as u32, by as u32);
+            (0..3)
+                .map(|i| (pa[i] as i32 - pb[i] as i32).unsigned_abs())
+                .sum::<u32>()
+        })
+        .sum::<u32>()
+        / cols.len().max(1) as u32
+}
+
+/// Detect static top rows (sticky header, up to 30% of frame height) and static
+/// bottom rows (sticky footer, up to 20% of frame height) that are near-identical
+/// (`row_diff <= 8`) at the same Y coordinates between `prev` and `next`.
+fn detect_sticky_bands(prev: &RgbaImage, next: &RgbaImage, cols: &[usize]) -> (usize, usize) {
+    let prev_h = prev.height() as usize;
+    let next_h = next.height() as usize;
+    let h = prev_h.min(next_h);
+    let max_top = h * 30 / 100;
+    let max_bottom = h * 20 / 100;
+
+    let mut sticky_top = 0;
+    while sticky_top < max_top && row_diff_cols(prev, sticky_top, next, sticky_top, cols) <= 8 {
+        sticky_top += 1;
     }
-    let h = prev.height().min(next.height()) as usize;
-    let w = prev.width() as usize;
-    // Sample columns for speed; compare rows with a small tolerance for
-    // compression/animation noise.
-    let cols: Vec<usize> = (0..w).step_by((w / 64).max(1)).collect();
-    let row_diff = |a: &RgbaImage, ay: usize, b: &RgbaImage, by: usize| -> u32 {
-        cols.iter()
-            .map(|&x| {
-                let pa = a.get_pixel(x as u32, ay as u32);
-                let pb = b.get_pixel(x as u32, by as u32);
-                (0..3)
-                    .map(|i| (pa[i] as i32 - pb[i] as i32).unsigned_abs())
-                    .sum::<u32>()
-            })
-            .sum::<u32>()
-            / cols.len().max(1) as u32
-    };
-    // Score every plausible overlap and keep the best match; a correct
-    // overlap is near-identical, wrong ones differ across sampled rows.
+
+    let mut sticky_bottom = 0;
+    while sticky_bottom < max_bottom
+        && sticky_top + sticky_bottom < h
+        && row_diff_cols(
+            prev,
+            prev_h - 1 - sticky_bottom,
+            next,
+            next_h - 1 - sticky_bottom,
+            cols,
+        ) <= 8
+    {
+        sticky_bottom += 1;
+    }
+
+    (sticky_top, sticky_bottom)
+}
+
+fn scroll_new_rows_in_band(
+    prev: &RgbaImage,
+    next: &RgbaImage,
+    sticky_top: usize,
+    sticky_bottom: usize,
+    cols: &[usize],
+) -> usize {
+    let prev_h = prev.height() as usize;
+    let next_h = next.height() as usize;
+    if prev.width() != next.width() || prev_h == 0 || next_h == 0 {
+        return next_h;
+    }
+    let prev_content_h = prev_h.saturating_sub(sticky_top + sticky_bottom);
+    let next_content_h = next_h.saturating_sub(sticky_top + sticky_bottom);
+    let content_h = prev_content_h.min(next_content_h);
+    if content_h == 0 {
+        return 0;
+    }
+
+    let prev_content_end = prev_h - sticky_bottom;
+    let min_overlap = (content_h / 5).max(8).min(content_h);
+    // Score every plausible overlap strictly within the content band
+    // `[sticky_top .. height - sticky_bottom]` and keep the best match.
     let mut best: Option<(u32, usize)> = None;
-    for overlap in (h / 5).max(8)..h {
-        let samples = overlap.min(32);
+    for overlap in (min_overlap..=content_h).rev() {
+        let samples = overlap.min(32).max(1);
         let mut total = 0u32;
         for k in 0..samples {
-            let ay = prev.height() as usize - overlap + k * overlap / samples;
-            let by = k * overlap / samples;
-            total += row_diff(
-                prev,
-                ay.min(prev.height() as usize - 1),
-                next,
-                by.min(next.height() as usize - 1),
-            );
+            let offset = k * overlap / samples;
+            let ay = prev_content_end - overlap + offset;
+            let by = sticky_top + offset;
+            total += row_diff_cols(prev, ay.min(prev_h - 1), next, by.min(next_h - 1), cols);
         }
         let score = total / samples as u32;
         if best.map(|(s, _)| score < s).unwrap_or(true) {
@@ -305,29 +357,114 @@ pub fn scroll_new_rows(prev: &RgbaImage, next: &RgbaImage) -> usize {
     if let Some((score, overlap)) = best
         && score <= 12
     {
-        return next.height() as usize - overlap;
+        return next_content_h.saturating_sub(overlap);
     }
-    next.height() as usize
+    next_content_h
+}
+
+fn match_scroll(prev: &RgbaImage, next: &RgbaImage) -> ScrollMatch {
+    if prev.width() != next.width() || prev.height() == 0 || next.height() == 0 {
+        return ScrollMatch {
+            sticky_top: 0,
+            sticky_bottom: 0,
+            new_rows: next.height() as usize,
+        };
+    }
+    let cols = sample_cols(prev.width() as usize);
+    let (sticky_top, sticky_bottom) = detect_sticky_bands(prev, next, &cols);
+    let new_rows = scroll_new_rows_in_band(prev, next, sticky_top, sticky_bottom, &cols);
+    ScrollMatch {
+        sticky_top,
+        sticky_bottom,
+        new_rows,
+    }
+}
+
+/// Find the vertical overlap between the bottom of `prev` and top of `next`,
+/// excluding any static sticky header/footer bands.
+/// Returns how many new content rows `next` contributes.
+pub fn scroll_new_rows(prev: &RgbaImage, next: &RgbaImage) -> usize {
+    match_scroll(prev, next).new_rows
 }
 
 pub fn stitch_scroll(frames: &[RgbaImage]) -> Result<RgbaImage> {
     let first = frames.first().context("Chưa có khung hình cuộn")?;
-    let mut parts: Vec<(usize, RgbaImage)> = vec![(0, first.clone())];
-    let mut total_h = first.height() as usize;
-    for pair in frames.windows(2) {
-        let new_rows = scroll_new_rows(&pair[0], &pair[1]);
+    if frames.len() == 1 {
+        return Ok(first.clone());
+    }
+
+    let matches: Vec<ScrollMatch> = frames
+        .windows(2)
+        .map(|pair| match_scroll(&pair[0], &pair[1]))
+        .collect();
+    let moving: Vec<&ScrollMatch> = matches.iter().filter(|m| m.new_rows > 0).collect();
+    if moving.is_empty() {
+        return Ok(first.clone());
+    }
+
+    // Use the narrowest static top/bottom band observed across moving pairs so
+    // transient static rows never clip real scrolling content.
+    let sticky_top = moving.iter().map(|m| m.sticky_top).min().unwrap_or(0);
+    let sticky_bottom = moving.iter().map(|m| m.sticky_bottom).min().unwrap_or(0);
+    let cols = sample_cols(first.width() as usize);
+
+    let first_h = first.height() as usize;
+    let first_keep = first_h.saturating_sub(sticky_bottom);
+    let first_strip = if first_keep == first_h {
+        first.clone()
+    } else {
+        imageops::crop_imm(first, 0, 0, first.width(), first_keep as u32).to_image()
+    };
+
+    let mut parts: Vec<(usize, RgbaImage)> = vec![(0, first_strip)];
+    let mut total_h = first_keep;
+    let mut last_frame = first;
+
+    for (pair, m) in frames.windows(2).zip(matches.iter()) {
+        let new_rows = if m.sticky_top == sticky_top && m.sticky_bottom == sticky_bottom {
+            m.new_rows
+        } else {
+            scroll_new_rows_in_band(&pair[0], &pair[1], sticky_top, sticky_bottom, &cols)
+        };
         if new_rows == 0 {
             continue;
         }
-        let start = pair[1].height() as usize - new_rows;
-        let strip = imageops::crop_imm(&pair[1], 0, start as u32, pair[1].width(), new_rows as u32)
-            .to_image();
+        let next_h = pair[1].height() as usize;
+        let content_end = next_h.saturating_sub(sticky_bottom);
+        let start = content_end.saturating_sub(new_rows);
+        let strip_h = content_end.saturating_sub(start);
+        if strip_h == 0 {
+            continue;
+        }
+        let strip =
+            imageops::crop_imm(&pair[1], 0, start as u32, pair[1].width(), strip_h as u32)
+                .to_image();
         parts.push((total_h, strip));
-        total_h += new_rows;
-        if total_h > 60_000 {
+        total_h += strip_h;
+        last_frame = &pair[1];
+        if total_h + sticky_bottom > 60_000 {
             break;
         }
     }
+
+    if sticky_bottom > 0 {
+        let last_h = last_frame.height() as usize;
+        let footer_h = sticky_bottom.min(last_h);
+        if footer_h > 0 {
+            let footer_y = last_h - footer_h;
+            let footer = imageops::crop_imm(
+                last_frame,
+                0,
+                footer_y as u32,
+                last_frame.width(),
+                footer_h as u32,
+            )
+            .to_image();
+            parts.push((total_h, footer));
+            total_h += footer_h;
+        }
+    }
+
     let mut out = RgbaImage::new(first.width(), total_h as u32);
     for (y, strip) in parts {
         imageops::overlay(&mut out, &strip, 0, y as i64);
@@ -335,15 +472,20 @@ pub fn stitch_scroll(frames: &[RgbaImage]) -> Result<RgbaImage> {
     Ok(out)
 }
 
-/// Guided scrolling capture: scrolls at the region centre and stitches frames.
-/// The caller hides the app window first. Stops when content stops moving.
-pub fn scrolling_capture(
+/// Guided scrolling capture with cancellation support: scrolls at the region
+/// centre and stitches frames. The caller hides the app window first. Stops
+/// when content stops moving or `cancel` is set.
+pub fn scrolling_capture_cancellable(
     monitor_index: usize,
     rect: Rect,
     max_frames: usize,
+    cancel: &AtomicBool,
     progress: &dyn Fn(usize),
 ) -> Result<RgbaImage> {
     use enigo::{Axis, Coordinate, Enigo, Mouse, Settings as EnigoSettings};
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Đã hủy chụp cuộn");
+    }
     let infos = monitors()?;
     let info = infos
         .get(monitor_index)
@@ -357,13 +499,22 @@ pub fn scrolling_capture(
         .move_mouse(cx, cy, Coordinate::Abs)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     std::thread::sleep(Duration::from_millis(350));
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Đã hủy chụp cuộn");
+    }
     let mut frames = vec![capture_region(monitor_index, rect)?];
     progress(1);
     for i in 0..max_frames {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         enigo
             .scroll(-6, Axis::Vertical)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         std::thread::sleep(Duration::from_millis(650));
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let frame = capture_region(monitor_index, rect)?;
         let new_rows = scroll_new_rows(frames.last().unwrap(), &frame);
         frames.push(frame);
@@ -373,6 +524,18 @@ pub fn scrolling_capture(
         }
     }
     stitch_scroll(&frames)
+}
+
+/// Guided scrolling capture: scrolls at the region centre and stitches frames.
+/// The caller hides the app window first. Stops when content stops moving.
+pub fn scrolling_capture(
+    monitor_index: usize,
+    rect: Rect,
+    max_frames: usize,
+    progress: &dyn Fn(usize),
+) -> Result<RgbaImage> {
+    let cancel = AtomicBool::new(false);
+    scrolling_capture_cancellable(monitor_index, rect, max_frames, &cancel, progress)
 }
 
 #[cfg(test)]
@@ -404,5 +567,83 @@ mod tests {
         assert_eq!(scroll_new_rows(&a, &b), 40);
         let out = stitch_scroll(&[a, b]).unwrap();
         assert_eq!(out.height(), 140);
+    }
+
+    #[test]
+    fn stitch_excludes_sticky_header_and_footer() {
+        let header_color = Rgba([15, 23, 42, 255]);
+        let footer_color = Rgba([30, 41, 59, 255]);
+        let content_color = |row: u32| -> Rgba<u8> {
+            Rgba([
+                (100 + row) as u8,
+                (120 + row / 2) as u8,
+                (230 - row) as u8,
+                255,
+            ])
+        };
+
+        let make_frame = |scroll_offset: u32| -> RgbaImage {
+            let mut img = RgbaImage::new(40, 100);
+            for y in 0..100 {
+                let px = if y < 20 {
+                    header_color
+                } else if y >= 88 {
+                    footer_color
+                } else {
+                    content_color(scroll_offset + (y - 20))
+                };
+                for x in 0..40 {
+                    img.put_pixel(x, y, px);
+                }
+            }
+            img
+        };
+
+        let f0 = make_frame(0);
+        let f1 = make_frame(30);
+        let f2 = make_frame(60);
+
+        assert_eq!(scroll_new_rows(&f0, &f1), 30);
+        assert_eq!(scroll_new_rows(&f1, &f2), 30);
+
+        let out = stitch_scroll(&[f0, f1, f2]).unwrap();
+        // 20px sticky header + 68px (f0 content) + 30px (f1 new) + 30px (f2 new) + 12px sticky footer = 160px
+        assert_eq!(out.height(), 160);
+
+        // Header appears once at the top.
+        for y in 0..20 {
+            assert_eq!(*out.get_pixel(10, y), header_color, "header row {y}");
+        }
+        // Content rows 0..128 are contiguous with no duplicated header or footer.
+        for r in 0..128 {
+            assert_eq!(
+                *out.get_pixel(10, 20 + r),
+                content_color(r),
+                "content row {r}"
+            );
+        }
+        // Footer appears once at the very end.
+        for y in 148..160 {
+            assert_eq!(*out.get_pixel(10, y), footer_color, "footer row {y}");
+        }
+    }
+
+    #[test]
+    fn scrolling_capture_cancellable_bails_when_cancelled_before_start() {
+        let cancel = AtomicBool::new(true);
+        let err = scrolling_capture_cancellable(
+            0,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            5,
+            &cancel,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Đã hủy chụp cuộn"));
     }
 }

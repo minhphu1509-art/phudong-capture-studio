@@ -96,3 +96,14 @@ scripts/
   create-desktop-shortcut.ps1  Tạo shortcut ngoài Desktop để kéo xuống Taskbar
   build-windows.ps1            Đóng gói portable ZIP và installer
 ```
+
+## Bản quyền & Ủng hộ nhà phát triển
+
+- **Bản quyền**: `PhuDong AI - 0766771509`
+- **Ngân hàng**: `MBBank` — STK: `0766771509` — Chủ TK: `Dong Minh Phu`
+- **PayPal**: `minhphu1509@gmail.com`
+- **Ví MoMo**: `0766771509`
+
+<p align="center">
+  <img src="assets/donate-qr.png" alt="VietQR MBBank - Dong Minh Phu - 0766771509" width="240" />
+</p>

@@ -18,6 +18,8 @@ use eframe::egui::{
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use theme::{
@@ -178,6 +180,9 @@ pub struct CaptureApp {
     auto_collapse_on_record: bool,
     last_recorded_video: Option<PathBuf>,
     app_icon: Option<TextureHandle>,
+    donate_qr_tex: Option<TextureHandle>,
+    show_donate_modal: bool,
+    scroll_cancel: Option<Arc<AtomicBool>>,
     quitting: bool,
     excluded_from_capture: bool,
 }
@@ -190,6 +195,9 @@ impl CaptureApp {
         let app_icon = image::load_from_memory(include_bytes!("../../assets/icon.png"))
             .ok()
             .map(|img| load_texture(&cc.egui_ctx, "app-icon-thumb", &img.to_rgba8()));
+        let donate_qr_tex = image::load_from_memory(include_bytes!("../../assets/donate-qr.png"))
+            .ok()
+            .map(|img| load_texture(&cc.egui_ctx, "donate-qr", &img.to_rgba8()));
         let (tx, rx) = channel();
         let platform = Platform::new_with_hotkeys(&hotkey_bindings_from_settings(&settings));
         let mut app = Self {
@@ -267,6 +275,9 @@ impl CaptureApp {
             auto_collapse_on_record: true,
             last_recorded_video: None,
             app_icon,
+            donate_qr_tex,
+            show_donate_modal: false,
+            scroll_cancel: None,
             quitting: false,
             excluded_from_capture: false,
             settings,
@@ -579,10 +590,15 @@ impl CaptureApp {
     fn compact_bar_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let tokens = self.tokens();
-        let rec_info = self
-            .recorder
-            .as_ref()
-            .map(|rec| (rec.is_paused(), rec.elapsed(), rec.supports_pause()));
+        let rec_info = self.recorder.as_ref().map(|rec| {
+            (
+                rec.is_paused(),
+                rec.elapsed(),
+                rec.supports_pause(),
+                rec.has_webcam,
+                rec.is_laser_enabled(),
+            )
+        });
 
         egui::Frame::default()
             .fill(tokens.bg_container)
@@ -611,7 +627,7 @@ impl CaptureApp {
                     ui.separator();
 
                     // When actively recording, show focused recording controls
-                    if let Some((is_paused, elapsed, can_pause)) = rec_info {
+                    if let Some((is_paused, elapsed, can_pause, has_webcam, laser_on)) = rec_info {
                         ant_tag(
                             ui,
                             &format!(
@@ -644,10 +660,38 @@ impl CaptureApp {
                         {
                             self.capture_snapshot_while_recording(&ctx);
                         }
+                        if ant_segmented_tab(ui, &tokens, laser_on, "Bút laser")
+                            .on_hover_text("Bật/tắt vệt bút laser theo con trỏ chuột")
+                            .clicked()
+                            && let Some(r) = &self.recorder
+                        {
+                            r.toggle_laser();
+                        }
+                        if has_webcam
+                            && ant_segmented_tab(ui, &tokens, self.webcam_bubble_float, "Cam")
+                                .on_hover_text("Hiện/ẩn bong bóng Webcam trực tiếp")
+                                .clicked()
+                        {
+                            self.webcam_bubble_float = !self.webcam_bubble_float;
+                        }
                         if ant_danger_button(ui, &tokens, "Dừng & Lưu", Vec2::new(92.0, 30.0))
                             .clicked()
                         {
                             self.stop_recording(&ctx);
+                        }
+                    } else if self.scroll_cancel.is_some() {
+                        ant_tag(ui, "Đang chụp cuộn…", tokens.primary, tokens.primary_bg);
+                        if ant_danger_button(
+                            ui,
+                            &tokens,
+                            "Hủy chụp cuộn (Esc)",
+                            Vec2::new(138.0, 30.0),
+                        )
+                        .clicked()
+                            && let Some(flag) = &self.scroll_cancel
+                        {
+                            flag.store(true, Ordering::Relaxed);
+                            self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
                         }
                     } else if self.starting_record {
                         ant_tag(ui, "Đang khởi động…", tokens.warning, tokens.warning_bg);
@@ -1305,7 +1349,10 @@ impl CaptureApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                AppEvent::Captured(img, label) => self.on_captured(ctx, img, label),
+                AppEvent::Captured(img, label) => {
+                    self.scroll_cancel = None;
+                    self.on_captured(ctx, img, label);
+                }
                 AppEvent::OverlayReady {
                     image,
                     monitor_index,
@@ -1374,6 +1421,7 @@ impl CaptureApp {
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 AppEvent::Error(msg) => {
+                    self.scroll_cancel = None;
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     self.set_error(format!("Lỗi: {msg}"));
                 }
@@ -1424,6 +1472,9 @@ impl CaptureApp {
                             self.last_record_stats = recorder::RecordStats::default();
                             self.last_recorded_video = None;
                             let out_display = handle.output.display().to_string();
+                            if handle.has_webcam {
+                                self.webcam_bubble_float = true;
+                            }
                             self.recorder = Some(handle);
                             self.platform.set_recording_state(true, false);
                             if self.auto_collapse_on_record && !self.compact_bar {
@@ -1443,6 +1494,10 @@ impl CaptureApp {
                     self.stopping_record = false;
                     self.platform.set_recording_state(false, false);
                     self.last_record_stats = recorder::RecordStats::default();
+                    if self.webcam_preview.is_none() {
+                        self.webcam_preview_tex = None;
+                        self.webcam_bubble_float = false;
+                    }
                     match res {
                         Ok(path) => {
                             self.history_loaded = false;
@@ -1535,15 +1590,23 @@ impl CaptureApp {
             OverlayPurpose::Scroll => {
                 let monitor_index = overlay.monitor_index;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                self.scroll_cancel = Some(cancel_flag.clone());
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(400));
                     let tx_progress = tx.clone();
-                    let result = capture::scrolling_capture(monitor_index, rect, 40, &move |n| {
-                        let _ = tx_progress
-                            .send(AppEvent::Status(format!("Chụp cuộn: đã ghép {n} khung…")));
-                    });
+                    let result = capture::scrolling_capture_cancellable(
+                        monitor_index,
+                        rect,
+                        40,
+                        &cancel_flag,
+                        &move |n| {
+                            let _ = tx_progress
+                                .send(AppEvent::Status(format!("Chụp cuộn: đã ghép {n} khung…")));
+                        },
+                    );
                     match result {
                         Ok(img) => {
                             let _ = tx.send(AppEvent::Captured(img, "Chụp cuộn trang".into()));
@@ -1554,7 +1617,7 @@ impl CaptureApp {
                     }
                     ctx2.request_repaint();
                 });
-                self.set_status("Đang chụp cuộn, vui lòng không di chuyển chuột…");
+                self.set_status("Đang chụp cuộn, nhấn Esc để dừng sớm…");
             }
         }
     }
@@ -1944,9 +2007,12 @@ impl CaptureApp {
                 rec.output.clone(),
                 self.last_record_stats.clone(),
                 rec.supports_pause(),
+                rec.has_webcam,
+                rec.is_laser_enabled(),
             )
         });
-        if let Some((is_paused, elapsed, output, stats, can_pause)) = rec_info {
+        if let Some((is_paused, elapsed, output, stats, can_pause, has_webcam, laser_on)) = rec_info
+        {
             ant_card(ui, &tokens, |ui| {
                 ui.horizontal(|ui| {
                     ant_tag(
@@ -2004,6 +2070,25 @@ impl CaptureApp {
                     }
                     if ui.button("Chụp ảnh khi đang quay").clicked() {
                         self.capture_snapshot_while_recording(&ctx);
+                    }
+                    if ant_segmented_tab(ui, &tokens, laser_on, "Bút laser")
+                        .on_hover_text("Bật/tắt vệt bút laser theo con trỏ chuột khi quay")
+                        .clicked()
+                        && let Some(r) = &self.recorder
+                    {
+                        r.toggle_laser();
+                    }
+                    if has_webcam
+                        && ant_segmented_tab(
+                            ui,
+                            &tokens,
+                            self.webcam_bubble_float,
+                            "Bong bóng Cam",
+                        )
+                        .on_hover_text("Hiện/ẩn bong bóng Webcam trực tiếp")
+                        .clicked()
+                    {
+                        self.webcam_bubble_float = !self.webcam_bubble_float;
                     }
                 });
             });
@@ -2994,6 +3079,29 @@ impl CaptureApp {
                         self.start_download_ffmpeg(&ctx);
                     }
                 }
+            });
+
+            ui.add_space(12.0);
+            ant_card(ui, &tokens, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Bản quyền: PhuDong AI - 0766771509")
+                            .strong()
+                            .color(tokens.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ant_primary_button(
+                            ui,
+                            &tokens,
+                            "Ủng hộ nhà phát triển",
+                            Vec2::new(172.0, 32.0),
+                        )
+                        .clicked()
+                        {
+                            self.show_donate_modal = true;
+                        }
+                    });
+                });
             });
 
             ui.add_space(12.0);
@@ -4392,6 +4500,31 @@ impl eframe::App for CaptureApp {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if let Some(rec) = &self.recorder
+            && rec.has_webcam
+        {
+            if let Ok(guard) = rec.live_webcam.try_lock()
+                && let Some(img) = guard.as_ref()
+            {
+                if let Some(tex) = &mut self.webcam_preview_tex {
+                    let color = ColorImage::from_rgba_unmultiplied(
+                        [img.width() as usize, img.height() as usize],
+                        img.as_raw(),
+                    );
+                    tex.set(
+                        color,
+                        TextureOptions {
+                            magnification: TextureFilter::Nearest,
+                            minification: TextureFilter::Linear,
+                            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                            mipmap_mode: Some(TextureFilter::Linear),
+                        },
+                    );
+                } else {
+                    self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", img));
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.pending_record.is_some() || self.starting_record || self.stopping_record {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else {
@@ -4417,13 +4550,15 @@ impl eframe::App for CaptureApp {
                 .show(ui, |ui| self.overlay_ui(ui));
             return;
         }
-        self.render_pinned_windows(&ctx);
-        if self.compact_bar {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| self.compact_bar_ui(ui));
-            return;
+        if self.scroll_cancel.is_some()
+            && self.overlay.is_none()
+            && ui.input(|i| i.key_pressed(Key::Escape))
+            && let Some(flag) = &self.scroll_cancel
+        {
+            flag.store(true, Ordering::Relaxed);
+            self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
         }
+        self.render_pinned_windows(&ctx);
         if self.webcam_bubble_float
             && let Some(tex) = self.webcam_preview_tex.clone()
         {
@@ -4478,6 +4613,12 @@ impl eframe::App for CaptureApp {
                 self.webcam_bubble_float = false;
             }
         }
+        if self.compact_bar {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.compact_bar_ui(ui));
+            return;
+        }
 
         // Ant Design Pro Header
         egui::Panel::top("topbar")
@@ -4500,6 +4641,19 @@ impl eframe::App for CaptureApp {
                     ui.separator();
                     if self.recorder.is_some() {
                         ant_tag(ui, "REC ĐANG QUAY", tokens.error, tokens.error_bg);
+                    }
+                    if self.scroll_cancel.is_some()
+                        && ant_danger_button(
+                            ui,
+                            &tokens,
+                            "Hủy chụp cuộn (Esc)",
+                            Vec2::new(148.0, 26.0),
+                        )
+                        .clicked()
+                        && let Some(flag) = &self.scroll_cancel
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                        self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
                     }
                     let status_color = if self.status_is_error {
                         tokens.error
@@ -4616,11 +4770,22 @@ impl eframe::App for CaptureApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new("Rust Native · Windows 10/11")
+                        RichText::new("© PhuDong AI - 0766771509\nRust Native · Windows 10/11")
                             .size(11.5)
                             .color(tokens.text_tertiary),
                     );
                     ui.add_space(6.0);
+                    if ant_primary_button(
+                        ui,
+                        &tokens,
+                        "Ủng hộ nhà phát triển",
+                        Vec2::new(ui.available_width(), 34.0),
+                    )
+                    .clicked()
+                    {
+                        self.show_donate_modal = true;
+                    }
+                    ui.add_space(8.0);
                     egui::Frame::default()
                         .fill(tokens.bg_subtle)
                         .stroke(Stroke::new(1.0, tokens.border_secondary))
@@ -4685,6 +4850,104 @@ impl eframe::App for CaptureApp {
                         });
                 }
             });
+
+        if self.show_donate_modal {
+            let mut open = self.show_donate_modal;
+            let mut close_clicked = false;
+            let mut copied_msg: Option<&'static str> = None;
+            egui::Window::new("Ủng hộ nhà phát triển — PhuDong AI")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_width(360.0)
+                .show(&ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("Cảm ơn bạn đã sử dụng PhuDong Capture Studio!")
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("Quét mã VietQR bên dưới để ủng hộ tác giả phát triển phần mềm.")
+                                .small()
+                                .color(tokens.text_secondary),
+                        );
+                        ui.add_space(8.0);
+                        if let Some(tex) = &self.donate_qr_tex {
+                            let sz = tex.resolution_vec2();
+                            let w = 240.0;
+                            let h = if sz.x > 0.0 { w * sz.y / sz.x } else { w };
+                            egui::Frame::default()
+                                .fill(Color32::WHITE)
+                                .stroke(Stroke::new(1.0, tokens.border_secondary))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.image((tex.id(), Vec2::new(w, h)));
+                                });
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ant_card(ui, &tokens, |ui| {
+                        egui::Grid::new("donate-info-grid")
+                            .num_columns(3)
+                            .spacing(Vec2::new(8.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Ngân hàng:").strong());
+                                ui.label("MBBank");
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.label(RichText::new("Số tài khoản:").strong());
+                                ui.label(RichText::new("0766771509").strong().color(tokens.primary));
+                                if ui.small_button("Sao chép").clicked() {
+                                    let _ = tools::copy_text_to_clipboard("0766771509");
+                                    copied_msg = Some("Đã sao chép STK MBBank: 0766771509");
+                                }
+                                ui.end_row();
+
+                                ui.label(RichText::new("Chủ tài khoản:").strong());
+                                ui.label("Dong Minh Phu");
+                                ui.label("");
+                                ui.end_row();
+
+                                ui.label(RichText::new("PayPal:").strong());
+                                ui.label("minhphu1509@gmail.com");
+                                if ui.small_button("Sao chép").clicked() {
+                                    let _ = tools::copy_text_to_clipboard("minhphu1509@gmail.com");
+                                    copied_msg = Some("Đã sao chép PayPal: minhphu1509@gmail.com");
+                                }
+                                ui.end_row();
+
+                                ui.label(RichText::new("Ví MoMo:").strong());
+                                ui.label("0766771509");
+                                if ui.small_button("Sao chép").clicked() {
+                                    let _ = tools::copy_text_to_clipboard("0766771509");
+                                    copied_msg = Some("Đã sao chép Ví MoMo: 0766771509");
+                                }
+                                ui.end_row();
+                            });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Bản quyền: PhuDong AI - 0766771509")
+                                .small()
+                                .color(tokens.text_tertiary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Đóng").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
+            if let Some(msg) = copied_msg {
+                self.set_status(msg);
+            }
+            self.show_donate_modal = open && !close_clicked;
+        }
 
         if self.page == Page::Editor && !ctx.egui_wants_keyboard_input() {
             let (undo_pressed, redo_pressed, copy_pressed, paste_pressed, delete_pressed, zoom_delta, ctrl_scroll_y) =
