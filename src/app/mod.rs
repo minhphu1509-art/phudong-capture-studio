@@ -932,6 +932,15 @@ impl CaptureApp {
             } else {
                 None
             },
+            audio_device_2: if self.settings.audio_enabled
+                && self.settings.audio_2_enabled
+                && !self.settings.audio_device_2.trim().is_empty()
+                && self.settings.video_format != VideoFormat::Gif
+            {
+                Some(self.settings.audio_device_2.clone())
+            } else {
+                None
+            },
             webcam_device: if (self.settings.webcam_enabled || webcam_only)
                 && !self.settings.webcam_device.trim().is_empty()
                 && (self.settings.video_format != VideoFormat::Gif || webcam_only)
@@ -947,6 +956,14 @@ impl CaptureApp {
             webcam_border: self.settings.webcam_border,
             webcam_only,
             cursor_highlight: self.settings.cursor_highlight,
+            click_ripple: self.settings.click_ripple,
+            keystroke_hud: self.settings.keystroke_hud,
+            auto_zoom: self.settings.auto_zoom,
+            video_frame_color: if self.settings.video_frame_enabled {
+                Some(self.settings.frame_color)
+            } else {
+                None
+            },
         }
     }
 
@@ -1811,7 +1828,21 @@ impl CaptureApp {
                     });
 
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.settings.cursor_highlight, "Vòng sáng con trỏ chuột");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.settings.cursor_highlight, "Vòng sáng con trỏ");
+                    ui.checkbox(&mut self.settings.click_ripple, "Sóng click chuột");
+                    ui.checkbox(&mut self.settings.keystroke_hud, "Hiện phím tắt (HUD)");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.settings.auto_zoom,
+                        "Auto-Zoom theo click (Screen Studio)",
+                    );
+                    ui.checkbox(
+                        &mut self.settings.video_frame_enabled,
+                        "Khung màu Studio cho video",
+                    );
+                });
                 if self.settings.video_format == VideoFormat::Mp4 {
                     ui.checkbox(
                         &mut self.settings.use_hw_encoder,
@@ -1843,7 +1874,7 @@ impl CaptureApp {
                     });
                     if self.settings.audio_enabled {
                         ui.horizontal(|ui| {
-                            ui.label("Audio:");
+                            ui.label("Audio 1:");
                             egui::ComboBox::from_id_salt("audio-device")
                                 .selected_text(if self.settings.audio_device.is_empty() {
                                     "Chưa chọn".into()
@@ -1861,6 +1892,31 @@ impl CaptureApp {
                                 });
                             ui.text_edit_singleline(&mut self.settings.audio_device);
                         });
+                        ui.checkbox(
+                            &mut self.settings.audio_2_enabled,
+                            "Trộn thêm kênh âm thanh 2 (Mic + Hệ thống)",
+                        );
+                        if self.settings.audio_2_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Audio 2:");
+                                egui::ComboBox::from_id_salt("audio-device-2")
+                                    .selected_text(if self.settings.audio_device_2.is_empty() {
+                                        "Chưa chọn".into()
+                                    } else {
+                                        self.settings.audio_device_2.clone()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for d in self.audio_devices.clone() {
+                                            ui.selectable_value(
+                                                &mut self.settings.audio_device_2,
+                                                d.clone(),
+                                                d,
+                                            );
+                                        }
+                                    });
+                                ui.text_edit_singleline(&mut self.settings.audio_device_2);
+                            });
+                        }
                     }
                     if self.settings.webcam_enabled || self.record_source == RecordSource::WebcamOnly
                     {

@@ -22,6 +22,7 @@ pub struct RecordConfig {
     pub output: PathBuf,
     pub ffmpeg_path: String,
     pub audio_device: Option<String>,
+    pub audio_device_2: Option<String>,
     pub webcam_device: Option<String>,
     pub webcam_width: u32,
     pub webcam_position: WebcamPosition,
@@ -30,6 +31,10 @@ pub struct RecordConfig {
     pub webcam_border: bool,
     pub webcam_only: bool,
     pub cursor_highlight: bool,
+    pub click_ripple: bool,
+    pub keystroke_hud: bool,
+    pub auto_zoom: bool,
+    pub video_frame_color: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -194,6 +199,229 @@ fn draw_cursor_highlight(raw: &mut [u8], width: u32, height: u32, cx: i32, cy: i
     }
 }
 
+fn draw_click_ripple(
+    raw: &mut [u8],
+    width: u32,
+    height: u32,
+    cx: i32,
+    cy: i32,
+    progress: f32,
+    color: [u8; 3],
+) {
+    let radius = 10.0 + progress * 36.0;
+    let fade = (1.0 - progress).clamp(0.0, 1.0);
+    let r_i = radius.ceil() as i32 + 4;
+    for y in (cy - r_i)..=(cy + r_i) {
+        for x in (cx - r_i)..=(cx + r_i) {
+            if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
+                continue;
+            }
+            let d = (((x - cx) as f32).powi(2) + ((y - cy) as f32).powi(2)).sqrt();
+            let ring = (2.6 - (d - radius).abs()).clamp(0.0, 1.0) * fade * 0.85;
+            if ring > 0.01 {
+                let idx = ((y as u32 * width + x as u32) * 4) as usize;
+                for i in 0..3 {
+                    raw[idx + i] =
+                        (color[i] as f32 * ring + raw[idx + i] as f32 * (1.0 - ring)).round() as u8;
+                }
+                raw[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+fn draw_keystroke_hud(raw: &mut [u8], width: u32, height: u32, label: &str) {
+    if label.is_empty() || width < 120 || height < 80 {
+        return;
+    }
+    let font_size = 24.0f32;
+    let tw = crate::effects::text_width(label, font_size, true);
+    let pill_w = (tw + 36.0).min(width as f32 - 32.0);
+    let pill_h = 44.0f32;
+    let x0 = ((width as f32 - pill_w) * 0.5).max(8.0);
+    let y0 = (height as f32 - pill_h - 32.0).max(8.0);
+    let radius = 12.0f32;
+    let cx = x0 + pill_w * 0.5;
+    let cy = y0 + pill_h * 0.5;
+
+    let ix0 = x0.floor().max(0.0) as u32;
+    let iy0 = y0.floor().max(0.0) as u32;
+    let ix1 = (x0 + pill_w).ceil().min(width as f32) as u32;
+    let iy1 = (y0 + pill_h).ceil().min(height as f32) as u32;
+    for y in iy0..iy1 {
+        for x in ix0..ix1 {
+            let qx = (x as f32 + 0.5 - cx).abs() - (pill_w * 0.5 - radius);
+            let qy = (y as f32 + 0.5 - cy).abs() - (pill_h * 0.5 - radius);
+            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                let a = cov * 0.82;
+                let idx = ((y * width + x) * 4) as usize;
+                for i in 0..3 {
+                    let bg = [20.0, 24.0, 32.0][i];
+                    raw[idx + i] = (bg * a + raw[idx + i] as f32 * (1.0 - a)).round() as u8;
+                }
+                raw[idx + 3] = 255;
+            }
+        }
+    }
+    // Render crisp white text into a small RgbaImage strip and composite.
+    let bw = ix1.saturating_sub(ix0).max(1);
+    let bh = iy1.saturating_sub(iy0).max(1);
+    let mut patch = RgbaImage::new(bw, bh);
+    for y in 0..bh {
+        for x in 0..bw {
+            let idx = (((iy0 + y) * width + (ix0 + x)) * 4) as usize;
+            patch.put_pixel(
+                x,
+                y,
+                image::Rgba([raw[idx], raw[idx + 1], raw[idx + 2], 255]),
+            );
+        }
+    }
+    crate::effects::draw_text(
+        &mut patch,
+        (bw as f32 - tw) * 0.5,
+        (bh as f32 - font_size) * 0.42,
+        label,
+        font_size,
+        image::Rgba([255, 255, 255, 255]),
+        true,
+    );
+    for y in 0..bh {
+        for x in 0..bw {
+            let p = patch.get_pixel(x, y);
+            let idx = (((iy0 + y) * width + (ix0 + x)) * 4) as usize;
+            raw[idx] = p[0];
+            raw[idx + 1] = p[1];
+            raw[idx + 2] = p[2];
+            raw[idx + 3] = 255;
+        }
+    }
+}
+
+fn apply_smooth_zoom(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    cx: f32,
+    cy: f32,
+) {
+    dst.resize((width * height * 4) as usize, 255);
+    let vw = (width as f32 / zoom).max(2.0);
+    let vh = (height as f32 / zoom).max(2.0);
+    let left = (cx - vw * 0.5).clamp(0.0, (width as f32 - vw).max(0.0));
+    let top = (cy - vh * 0.5).clamp(0.0, (height as f32 - vh).max(0.0));
+    let sx = vw / width as f32;
+    let sy = vh / height as f32;
+    let max_x = width - 1;
+    let max_y = height - 1;
+    for y in 0..height {
+        let fy = top + y as f32 * sy;
+        let y0 = (fy as u32).min(max_y);
+        let y1 = (y0 + 1).min(max_y);
+        let wy = fy - y0 as f32;
+        let row0 = (y0 * width * 4) as usize;
+        let row1 = (y1 * width * 4) as usize;
+        let drow = (y * width * 4) as usize;
+        for x in 0..width {
+            let fx = left + x as f32 * sx;
+            let x0 = (fx as u32).min(max_x);
+            let x1 = (x0 + 1).min(max_x);
+            let wx = fx - x0 as f32;
+            let i00 = row0 + (x0 * 4) as usize;
+            let i10 = row0 + (x1 * 4) as usize;
+            let i01 = row1 + (x0 * 4) as usize;
+            let i11 = row1 + (x1 * 4) as usize;
+            let di = drow + (x * 4) as usize;
+            for c in 0..3 {
+                let top_v = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
+                let bot_v = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
+                dst[di + c] = (top_v * (1.0 - wy) + bot_v * wy).round() as u8;
+            }
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn poll_mouse_buttons() -> (bool, bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    unsafe {
+        let l = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        let r = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
+        (l, r)
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn poll_mouse_buttons() -> (bool, bool) {
+    (false, false)
+}
+
+#[cfg(target_os = "windows")]
+fn poll_pressed_key_label() -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    };
+    let down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+    let ctrl = down(VK_CONTROL.0 as i32);
+    let alt = down(VK_MENU.0 as i32);
+    let shift = down(VK_SHIFT.0 as i32);
+    let mut main_key: Option<String> = None;
+    for vk in 0x41..=0x5Ai32 {
+        if down(vk) {
+            main_key = Some((vk as u8 as char).to_string());
+            break;
+        }
+    }
+    if main_key.is_none() {
+        for vk in 0x30..=0x39i32 {
+            if down(vk) {
+                main_key = Some((vk as u8 as char).to_string());
+                break;
+            }
+        }
+    }
+    if main_key.is_none() {
+        for (vk, name) in [
+            (VK_RETURN.0 as i32, "Enter"),
+            (VK_ESCAPE.0 as i32, "Esc"),
+            (VK_TAB.0 as i32, "Tab"),
+            (VK_SPACE.0 as i32, "Space"),
+        ] {
+            if down(vk) {
+                main_key = Some(name.to_string());
+                break;
+            }
+        }
+    }
+    let key = main_key?;
+    if !ctrl && !alt && key.len() == 1 {
+        // Avoid spamming HUD on normal typing; show shortcuts or special keys.
+        return None;
+    }
+    let mut parts = Vec::new();
+    if ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if alt {
+        parts.push("Alt".to_string());
+    }
+    if shift {
+        parts.push("Shift".to_string());
+    }
+    parts.push(key);
+    Some(parts.join(" + "))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn poll_pressed_key_label() -> Option<String> {
+    None
+}
+
 fn detect_hw_h264_encoder(ffmpeg: &Path) -> Option<&'static str> {
     let out = Command::new(ffmpeg)
         .args(["-hide_banner", "-encoders"])
@@ -305,7 +533,7 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         .arg(cfg.fps.to_string())
         .args(["-i", "pipe:0"]);
     let mut input_index = 1usize;
-    let mut audio_index = None;
+    let mut audio_indices: Vec<usize> = Vec::new();
     let mut webcam_index = None;
     if let Some(device) = &cfg.webcam_device {
         #[cfg(target_os = "windows")]
@@ -315,14 +543,24 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         webcam_index = Some(input_index);
         input_index += 1;
     }
-    if let Some(device) = &cfg.audio_device {
-        #[cfg(target_os = "windows")]
-        cmd.args(["-f", "dshow", "-i", &format!("audio={device}")]);
-        #[cfg(not(target_os = "windows"))]
-        cmd.args(["-f", "pulse", "-i", device]);
-        audio_index = Some(input_index);
+    for dev in [&cfg.audio_device, &cfg.audio_device_2] {
+        if let Some(device) = dev {
+            #[cfg(target_os = "windows")]
+            cmd.args(["-f", "dshow", "-i", &format!("audio={device}")]);
+            #[cfg(not(target_os = "windows"))]
+            cmd.args(["-f", "pulse", "-i", device]);
+            audio_indices.push(input_index);
+            input_index += 1;
+        }
     }
-    let even = "pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1,format=yuv420p";
+    let frame_pad = if let Some([r, g, b]) = cfg.video_frame_color {
+        format!("pad=iw+56:ih+56:28:28:color=#{r:02X}{g:02X}{b:02X},")
+    } else {
+        String::new()
+    };
+    let even = format!("{frame_pad}pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1,format=yuv420p");
+    let mut filter_parts: Vec<String> = Vec::new();
+    let video_map: String;
     if let Some(wi) = webcam_index {
         let w = cfg.webcam_width.max(160);
         let pos = cfg.webcam_position.overlay_expr();
@@ -345,19 +583,31 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
                 cfg.fps
             )
         };
-        let filter = format!("[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto[v]");
-        cmd.args(["-filter_complex", &filter, "-map", "[v]"]);
+        filter_parts.push(format!("[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto[v]"));
+        video_map = "[v]".into();
     } else if cfg.format == VideoFormat::Gif {
-        let filter = format!(
+        filter_parts.push(format!(
             "[0:v]fps={},scale=min(1280\\,iw):-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle[v]",
             cfg.fps.min(20)
-        );
-        cmd.args(["-filter_complex", &filter, "-map", "[v]"]);
+        ));
+        video_map = "[v]".into();
     } else {
-        cmd.args(["-vf", even, "-map", "0:v"]);
+        filter_parts.push(format!("[0:v]{even}[v]"));
+        video_map = "[v]".into();
     }
-    if let Some(ai) = audio_index {
-        cmd.arg("-map").arg(format!("{ai}:a"));
+    let audio_map: Option<String> = if audio_indices.len() >= 2 {
+        let a0 = audio_indices[0];
+        let a1 = audio_indices[1];
+        filter_parts.push(format!(
+            "[{a0}:a][{a1}:a]amix=inputs=2:duration=longest:dropout_transition=2[aout]"
+        ));
+        Some("[aout]".into())
+    } else {
+        audio_indices.first().map(|ai| format!("{ai}:a"))
+    };
+    cmd.args(["-filter_complex", &filter_parts.join(";"), "-map", &video_map]);
+    if let Some(amap) = &audio_map {
+        cmd.arg("-map").arg(amap);
     }
     let hw_encoder = if cfg.use_hw_encoder && cfg.format == VideoFormat::Mp4 {
         detect_hw_h264_encoder(ffmpeg)
@@ -365,7 +615,7 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         None
     };
     cmd.args(encoder_args(cfg, hw_encoder));
-    if audio_index.is_some() {
+    if audio_map.is_some() {
         match cfg.format {
             VideoFormat::Mp4 => {
                 cmd.args(["-c:a", "aac", "-b:a", "160k"]);
@@ -491,7 +741,8 @@ fn record_loop(
         let mut child = spawn_ffmpeg(&ffmpeg, &cfg, width, height)?;
         let mut stdin = child.stdin.take().context("FFmpeg stdin không khả dụng")?;
         let frame_duration = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
-        let mut enigo = if cfg.cursor_highlight {
+        let need_pointer = cfg.cursor_highlight || cfg.click_ripple || cfg.auto_zoom;
+        let mut enigo = if need_pointer {
             enigo::Enigo::new(&enigo::Settings::default()).ok()
         } else {
             None
@@ -503,6 +754,13 @@ fn record_loop(
         let mut slot_start = Instant::now();
         let mut pause_begin: Option<Instant> = None;
         let mut scratch_frame: Vec<u8> = Vec::new();
+        let mut prev_buttons = (false, false);
+        let mut ripples: Vec<(i32, i32, Instant, [u8; 3])> = Vec::new();
+        let mut hud_key: Option<(String, Instant)> = None;
+        let mut cur_zoom = 1.0f32;
+        let mut zoom_cx = width as f32 * 0.5;
+        let mut zoom_cy = height as f32 * 0.5;
+        let mut zoom_target: Option<(f32, f32, Instant)> = None;
         while !stop.load(Ordering::Relaxed) {
             if paused.load(Ordering::Relaxed) {
                 if pause_begin.is_none() {
@@ -542,14 +800,107 @@ fn record_loop(
                     Err(_) => break,
                 }
             }
-            let write_result = if let Some(e) = enigo.as_mut() {
-                use enigo::Mouse;
-                scratch_frame.clear();
-                scratch_frame.extend_from_slice(&latest);
-                if let Ok((mx, my)) = e.location() {
-                    let cx = mx - cfg.monitor_origin.0 - region_offset.0;
-                    let cy = my - cfg.monitor_origin.1 - region_offset.1;
-                    draw_cursor_highlight(&mut scratch_frame, width, height, cx, cy);
+            let needs_overlay = cfg.cursor_highlight
+                || cfg.click_ripple
+                || cfg.keystroke_hud
+                || cfg.auto_zoom;
+            let write_result = if needs_overlay {
+                let mut cursor_pos: Option<(i32, i32)> = None;
+                if let Some(e) = enigo.as_mut() {
+                    use enigo::Mouse;
+                    if let Ok((mx, my)) = e.location() {
+                        cursor_pos = Some((
+                            mx - cfg.monitor_origin.0 - region_offset.0,
+                            my - cfg.monitor_origin.1 - region_offset.1,
+                        ));
+                    }
+                }
+                if cfg.click_ripple || cfg.auto_zoom {
+                    let buttons = poll_mouse_buttons();
+                    if let Some((cx, cy)) = cursor_pos {
+                        if buttons.0 && !prev_buttons.0 {
+                            if cfg.click_ripple {
+                                ripples.push((cx, cy, Instant::now(), [22, 119, 255]));
+                            }
+                            if cfg.auto_zoom {
+                                zoom_target = Some((
+                                    cx as f32,
+                                    cy as f32,
+                                    Instant::now() + Duration::from_millis(1800),
+                                ));
+                            }
+                        }
+                        if buttons.1 && !prev_buttons.1 && cfg.click_ripple {
+                            ripples.push((cx, cy, Instant::now(), [255, 77, 79]));
+                        }
+                    }
+                    prev_buttons = buttons;
+                }
+                if cfg.keystroke_hud
+                    && let Some(label) = poll_pressed_key_label()
+                {
+                    hud_key = Some((label, Instant::now() + Duration::from_millis(1200)));
+                }
+                if cfg.auto_zoom {
+                    let (tz, tx, ty) = match zoom_target {
+                        Some((tx, ty, until)) if Instant::now() < until => (1.65f32, tx, ty),
+                        _ => (1.0f32, width as f32 * 0.5, height as f32 * 0.5),
+                    };
+                    cur_zoom += (tz - cur_zoom) * 0.14;
+                    zoom_cx += (tx - zoom_cx) * 0.16;
+                    zoom_cy += (ty - zoom_cy) * 0.16;
+                }
+                if cfg.auto_zoom && cur_zoom > 1.01 {
+                    apply_smooth_zoom(
+                        &latest,
+                        &mut scratch_frame,
+                        width,
+                        height,
+                        cur_zoom,
+                        zoom_cx,
+                        zoom_cy,
+                    );
+                } else {
+                    scratch_frame.clear();
+                    scratch_frame.extend_from_slice(&latest);
+                }
+                let map_pt = |px: i32, py: i32| -> (i32, i32) {
+                    if cfg.auto_zoom && cur_zoom > 1.01 {
+                        let vw = width as f32 / cur_zoom;
+                        let vh = height as f32 / cur_zoom;
+                        let left = (zoom_cx - vw * 0.5).clamp(0.0, (width as f32 - vw).max(0.0));
+                        let top = (zoom_cy - vh * 0.5).clamp(0.0, (height as f32 - vh).max(0.0));
+                        (
+                            ((px as f32 - left) * cur_zoom).round() as i32,
+                            ((py as f32 - top) * cur_zoom).round() as i32,
+                        )
+                    } else {
+                        (px, py)
+                    }
+                };
+                if cfg.cursor_highlight
+                    && let Some((cx, cy)) = cursor_pos
+                {
+                    let (mx, my) = map_pt(cx, cy);
+                    draw_cursor_highlight(&mut scratch_frame, width, height, mx, my);
+                }
+                if cfg.click_ripple {
+                    let now = Instant::now();
+                    ripples.retain(|(_, _, t, _)| now.duration_since(*t).as_secs_f32() < 0.38);
+                    for &(rx, ry, t, col) in &ripples {
+                        let p = now.duration_since(t).as_secs_f32() / 0.38;
+                        let (mx, my) = map_pt(rx, ry);
+                        draw_click_ripple(&mut scratch_frame, width, height, mx, my, p, col);
+                    }
+                }
+                if cfg.keystroke_hud
+                    && let Some((ref label, until)) = hud_key
+                {
+                    if Instant::now() < until {
+                        draw_keystroke_hud(&mut scratch_frame, width, height, label);
+                    } else {
+                        hud_key = None;
+                    }
                 }
                 stdin.write_all(&scratch_frame)
             } else {
@@ -959,6 +1310,7 @@ mod tests {
             output: PathBuf::from("out.mp4"),
             ffmpeg_path: String::new(),
             audio_device: None,
+            audio_device_2: None,
             webcam_device: None,
             webcam_width: 320,
             webcam_position: WebcamPosition::BottomRight,
@@ -967,6 +1319,10 @@ mod tests {
             webcam_border: true,
             webcam_only: false,
             cursor_highlight: true,
+            click_ripple: false,
+            keystroke_hud: false,
+            auto_zoom: false,
+            video_frame_color: None,
         }
     }
 

@@ -151,6 +151,7 @@ fn run_cli(args: &[String]) -> anyhow::Result<bool> {
             output,
             ffmpeg_path: settings.ffmpeg_path.clone(),
             audio_device: None,
+            audio_device_2: None,
             webcam_device: None,
             webcam_width: settings.webcam_width,
             webcam_position: settings.webcam_position,
@@ -159,6 +160,10 @@ fn run_cli(args: &[String]) -> anyhow::Result<bool> {
             webcam_border: settings.webcam_border,
             webcam_only: false,
             cursor_highlight: settings.cursor_highlight,
+            click_ripple: settings.click_ripple,
+            keystroke_hud: settings.keystroke_hud,
+            auto_zoom: settings.auto_zoom,
+            video_frame_color: None,
         })?;
         std::thread::sleep(Duration::from_secs(seconds));
         let path = handle.stop()?;
