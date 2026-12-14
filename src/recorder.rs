@@ -179,26 +179,7 @@ pub fn ffmpeg_version(configured: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Parse `ffmpeg -list_devices` (Windows DirectShow) output.
-pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)> {
-    let ffmpeg = find_ffmpeg(configured).context("Chưa tìm thấy FFmpeg")?;
-    let out = hidden_command(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-list_devices",
-            "true",
-            "-f",
-            "dshow",
-            "-i",
-            "dummy",
-        ])
-        .output()
-        .context("Không chạy được FFmpeg để liệt kê thiết bị")?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn parse_dshow_devices(text: &str) -> (Vec<String>, Vec<String>) {
     let mut video = Vec::new();
     let mut audio = Vec::new();
     let mut section = "";
@@ -219,14 +200,44 @@ pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)
             && let Some(end) = line[start + 1..].find('"')
         {
             let name = line[start + 1..start + 1 + end].to_string();
-            match section {
-                "video" => video.push(name),
-                "audio" => audio.push(name),
-                _ => {}
+            let after = line[start + 1 + end + 1..].to_lowercase();
+            if after.contains("(video)") {
+                video.push(name);
+            } else if after.contains("(audio)") {
+                audio.push(name);
+            } else {
+                match section {
+                    "video" => video.push(name),
+                    "audio" => audio.push(name),
+                    _ => {}
+                }
             }
         }
     }
-    Ok((video, audio))
+    (video, audio)
+}
+
+/// Parse `ffmpeg -list_devices` (Windows DirectShow) output.
+pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)> {
+    let ffmpeg = find_ffmpeg(configured).context("Chưa tìm thấy FFmpeg")?;
+    let out = hidden_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-list_devices",
+            "true",
+            "-f",
+            "dshow",
+            "-i",
+            "dummy",
+        ])
+        .output()
+        .context("Không chạy được FFmpeg để liệt kê thiết bị")?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(parse_dshow_devices(&text))
 }
 
 fn draw_cursor_highlight(raw: &mut [u8], width: u32, height: u32, cx: i32, cy: i32) {
@@ -644,7 +655,6 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     let mut cmd = hidden_command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-fflags", "+nobuffer"])
-        .args(["-thread_queue_size", "64"])
         .args(["-f", "rawvideo", "-pixel_format", "rgba"])
         .arg("-video_size")
         .arg(format!("{width}x{height}"))
@@ -656,18 +666,18 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     let mut webcam_index = None;
     if let Some(device) = &cfg.webcam_device {
         #[cfg(target_os = "windows")]
-        cmd.args(["-thread_queue_size", "64", "-f", "dshow", "-i", &format!("video={device}")]);
+        cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
         #[cfg(not(target_os = "windows"))]
-        cmd.args(["-thread_queue_size", "64", "-f", "v4l2", "-i", device]);
+        cmd.args(["-f", "v4l2", "-i", device]);
         webcam_index = Some(input_index);
         input_index += 1;
     }
     for dev in [&cfg.audio_device, &cfg.audio_device_2] {
         if let Some(device) = dev {
             #[cfg(target_os = "windows")]
-            cmd.args(["-thread_queue_size", "512", "-f", "dshow", "-i", &format!("audio={device}")]);
+            cmd.args(["-f", "dshow", "-i", &format!("audio={device}")]);
             #[cfg(not(target_os = "windows"))]
-            cmd.args(["-thread_queue_size", "512", "-f", "pulse", "-i", device]);
+            cmd.args(["-f", "pulse", "-i", device]);
             audio_indices.push(input_index);
             input_index += 1;
         }
@@ -744,6 +754,8 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
             }
             VideoFormat::Gif => {}
         }
+    }
+    if audio_map.is_some() || webcam_index.is_some() {
         cmd.args(["-shortest"]);
     }
     cmd.arg(&cfg.output)
@@ -1500,5 +1512,28 @@ mod tests {
         apply_smooth_zoom(&src, &mut dst, w, h, 1.5, 8.0, 6.0);
         assert_eq!(dst.len(), src.len());
         assert!(dst.chunks_exact(4).all(|px| px[3] == 255 && px[0] == 120));
+    }
+
+    #[test]
+    fn parse_dshow_devices_supports_ffmpeg8_and_legacy() {
+        let ff8 = r#"
+[in#0 @ 000001] "USB Camera" (video)
+[in#0 @ 000001]   Alternative name "@device_pnp_..."
+[in#0 @ 000001] "Microphone (USB Audio)" (audio)
+[in#0 @ 000001] "Stereo Mix (Realtek)" (audio)
+"#;
+        let (v, a) = parse_dshow_devices(ff8);
+        assert_eq!(v, vec!["USB Camera"]);
+        assert_eq!(a, vec!["Microphone (USB Audio)", "Stereo Mix (Realtek)"]);
+
+        let legacy = r#"
+[dshow @ 000001] DirectShow video devices
+[dshow @ 000001]  "Integrated Webcam"
+[dshow @ 000001] DirectShow audio devices
+[dshow @ 000001]  "Internal Mic"
+"#;
+        let (v2, a2) = parse_dshow_devices(legacy);
+        assert_eq!(v2, vec!["Integrated Webcam"]);
+        assert_eq!(a2, vec!["Internal Mic"]);
     }
 }

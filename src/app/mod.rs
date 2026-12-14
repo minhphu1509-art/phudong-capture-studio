@@ -259,7 +259,20 @@ impl CaptureApp {
         }
         app.select_first_browser();
         app.refresh_ffmpeg_version(&cc.egui_ctx);
+        app.refresh_dshow_devices(&cc.egui_ctx);
         app
+    }
+
+    fn refresh_dshow_devices(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let path = self.settings.ffmpeg_path.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            if let Ok((v, a)) = recorder::list_dshow_devices(&path) {
+                let _ = tx.send(AppEvent::Devices(v, a));
+                ctx2.request_repaint();
+            }
+        });
     }
 
     fn refresh_ffmpeg_version(&mut self, ctx: &egui::Context) {
