@@ -5,7 +5,7 @@ use crate::capture::{self, MonitorInfo, WindowInfo};
 use crate::effects::{self, Adjustments};
 use crate::geometry::Rect as CaptureRect;
 use crate::platform::{AppCommand, Platform};
-use crate::recorder::{self, RecordConfig, RecorderHandle};
+use crate::recorder::{self, RecordConfig, RecorderHandle, WebcamPreviewHandle};
 use crate::settings::{
     FrameStyle, ImageFormat, Settings, VideoFormat, VideoQuality, WebcamPosition,
 };
@@ -60,6 +60,7 @@ enum RecordSource {
     FullScreen,
     Region,
     Window,
+    WebcamOnly,
 }
 
 enum AppEvent {
@@ -76,6 +77,7 @@ enum AppEvent {
     RecordStopped(Result<PathBuf, String>),
     ThumbnailReady(PathBuf, RgbaImage),
     VideoToolDone(Result<PathBuf, String>),
+    FfmpegDownloaded(Result<PathBuf, String>),
 }
 
 struct OverlayState {
@@ -110,6 +112,10 @@ pub struct CaptureApp {
     record_source: RecordSource,
     audio_devices: Vec<String>,
     video_devices: Vec<String>,
+    webcam_preview: Option<WebcamPreviewHandle>,
+    webcam_preview_tex: Option<TextureHandle>,
+    webcam_bubble_float: bool,
+    ffmpeg_downloading: bool,
     // Editor
     editor_tab: EditorTab,
     current_image: Option<RgbaImage>,
@@ -187,6 +193,10 @@ impl CaptureApp {
             record_source: RecordSource::FullScreen,
             audio_devices: Vec::new(),
             video_devices: Vec::new(),
+            webcam_preview: None,
+            webcam_preview_tex: None,
+            webcam_bubble_float: false,
+            ffmpeg_downloading: false,
             editor_tab: EditorTab::Annotate,
             current_image: None,
             current_source: String::new(),
@@ -613,16 +623,18 @@ impl CaptureApp {
                             RecordSource::FullScreen => "Màn",
                             RecordSource::Region => "Vùng",
                             RecordSource::Window => "Cửa sổ",
+                            RecordSource::WebcamOnly => "Webcam",
                         };
                         if ui
                             .button(src_label)
-                            .on_hover_text("Đổi nguồn quay: Toàn màn / Vùng / Cửa sổ")
+                            .on_hover_text("Đổi nguồn quay: Toàn màn / Vùng / Cửa sổ / Webcam")
                             .clicked()
                         {
                             self.record_source = match self.record_source {
                                 RecordSource::FullScreen => RecordSource::Region,
                                 RecordSource::Region => RecordSource::Window,
-                                RecordSource::Window => RecordSource::FullScreen,
+                                RecordSource::Window => RecordSource::WebcamOnly,
+                                RecordSource::WebcamOnly => RecordSource::FullScreen,
                             };
                         }
                     }
@@ -842,6 +854,55 @@ impl CaptureApp {
         Ok(path)
     }
 
+    fn stop_webcam_preview(&mut self) {
+        if let Some(h) = self.webcam_preview.take() {
+            h.stop();
+        }
+        self.webcam_preview_tex = None;
+        self.webcam_bubble_float = false;
+    }
+
+    fn toggle_webcam_preview(&mut self) {
+        if self.webcam_preview.is_some() {
+            self.stop_webcam_preview();
+            self.set_status("Đã tắt xem trước Webcam");
+            return;
+        }
+        let dev = self.settings.webcam_device.clone();
+        match WebcamPreviewHandle::start(
+            &self.settings.ffmpeg_path,
+            dev,
+            self.settings.webcam_mirror,
+            self.settings.webcam_round,
+            self.settings.webcam_border,
+        ) {
+            Ok(h) => {
+                self.webcam_preview = Some(h);
+                self.set_status("Đang xem trước Webcam trực tiếp");
+            }
+            Err(e) => self.set_error(format!("{e:#}")),
+        }
+    }
+
+    fn start_download_ffmpeg(&mut self, ctx: &egui::Context) {
+        if self.ffmpeg_downloading {
+            return;
+        }
+        let dest_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("tools")))
+            .unwrap_or_else(|| self.settings.output_dir.join("tools"));
+        self.ffmpeg_downloading = true;
+        self.set_status("Đang tải FFmpeg tự động (~75 MB), vui lòng đợi…");
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = recorder::download_ffmpeg(&dest_dir).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::FfmpegDownloaded(res));
+            ctx2.request_repaint();
+        });
+    }
+
     // ---------- recording ----------
     fn record_config(&self, region: Option<CaptureRect>) -> RecordConfig {
         let origin = self
@@ -849,6 +910,7 @@ impl CaptureApp {
             .get(self.selected_monitor)
             .map(|m| (m.x, m.y))
             .unwrap_or((0, 0));
+        let webcam_only = self.record_source == RecordSource::WebcamOnly;
         RecordConfig {
             monitor_index: self.selected_monitor,
             monitor_origin: origin,
@@ -870,9 +932,9 @@ impl CaptureApp {
             } else {
                 None
             },
-            webcam_device: if self.settings.webcam_enabled
+            webcam_device: if (self.settings.webcam_enabled || webcam_only)
                 && !self.settings.webcam_device.trim().is_empty()
-                && self.settings.video_format != VideoFormat::Gif
+                && (self.settings.video_format != VideoFormat::Gif || webcam_only)
             {
                 Some(self.settings.webcam_device.clone())
             } else {
@@ -881,6 +943,9 @@ impl CaptureApp {
             webcam_width: self.settings.webcam_width,
             webcam_position: self.settings.webcam_position,
             webcam_round: self.settings.webcam_round,
+            webcam_mirror: self.settings.webcam_mirror,
+            webcam_border: self.settings.webcam_border,
+            webcam_only,
             cursor_highlight: self.settings.cursor_highlight,
         }
     }
@@ -889,6 +954,10 @@ impl CaptureApp {
         if self.recorder.is_some() {
             self.stop_recording(ctx);
             return;
+        }
+        // Release DirectShow webcam before FFmpeg recording opens it.
+        if self.settings.webcam_enabled || self.record_source == RecordSource::WebcamOnly {
+            self.stop_webcam_preview();
         }
         let cfg = self.record_config(region);
         let wait = Duration::from_secs(self.settings.countdown_seconds as u64);
@@ -902,7 +971,7 @@ impl CaptureApp {
 
     fn start_record_source(&mut self, ctx: &egui::Context) {
         match self.record_source {
-            RecordSource::FullScreen => self.queue_record(ctx, None),
+            RecordSource::FullScreen | RecordSource::WebcamOnly => self.queue_record(ctx, None),
             RecordSource::Region => self.start_region(ctx, OverlayPurpose::Record),
             RecordSource::Window => {
                 let Some(pos) = self.selected_window else {
@@ -1143,6 +1212,17 @@ impl CaptureApp {
                             self.history_loaded = false;
                             self.trim_target = None;
                             self.set_status(format!("Đã xuất xong: {}", path.display()));
+                        }
+                        Err(e) => self.set_error(e),
+                    }
+                }
+                AppEvent::FfmpegDownloaded(res) => {
+                    self.ffmpeg_downloading = false;
+                    match res {
+                        Ok(path) => {
+                            self.settings.ffmpeg_path = path.to_string_lossy().to_string();
+                            let _ = self.settings.save();
+                            self.set_status(format!("Đã tải xong FFmpeg: {}", path.display()));
                         }
                         Err(e) => self.set_error(e),
                     }
@@ -1593,6 +1673,7 @@ impl CaptureApp {
                         (RecordSource::FullScreen, "Toàn màn hình"),
                         (RecordSource::Region, "Vùng chọn"),
                         (RecordSource::Window, "Cửa sổ / Web"),
+                        (RecordSource::WebcamOnly, "Chỉ Webcam"),
                     ] {
                         if ant_segmented_tab(ui, &tokens, self.record_source == src, label).clicked()
                         {
@@ -1635,12 +1716,34 @@ impl CaptureApp {
                         tokens.success,
                         tokens.success_bg,
                     ),
-                    None => ant_alert(
-                        ui,
-                        "Chưa tìm thấy FFmpeg. Đặt ffmpeg.exe cạnh ứng dụng hoặc cấu hình trong Cài đặt.",
-                        tokens.warning,
-                        tokens.warning_bg,
-                    ),
+                    None => {
+                        ant_alert(
+                            ui,
+                            "Chưa tìm thấy FFmpeg. Đặt ffmpeg.exe cạnh ứng dụng hoặc bấm tải tự động bên dưới.",
+                            tokens.warning,
+                            tokens.warning_bg,
+                        );
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(
+                                !self.ffmpeg_downloading,
+                                egui::Button::new(if self.ffmpeg_downloading {
+                                    "Đang tải FFmpeg tự động…"
+                                } else {
+                                    "Tự tải FFmpeg (1-click)"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.start_download_ffmpeg(&ctx);
+                        }
+                    }
+                }
+                if let Some(tex) = &self.webcam_preview_tex {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Xem trước Webcam trực tiếp").small().strong());
+                    ui.add_space(4.0);
+                    ui.image((tex.id(), Vec2::splat(170.0)));
                 }
             });
 
@@ -1759,7 +1862,8 @@ impl CaptureApp {
                             ui.text_edit_singleline(&mut self.settings.audio_device);
                         });
                     }
-                    if self.settings.webcam_enabled {
+                    if self.settings.webcam_enabled || self.record_source == RecordSource::WebcamOnly
+                    {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Webcam:");
                             egui::ComboBox::from_id_salt("webcam-device")
@@ -1777,25 +1881,57 @@ impl CaptureApp {
                                         );
                                     }
                                 });
+                            for (label, px) in [("S", 200u32), ("M", 280), ("L", 380)] {
+                                if ant_segmented_tab(
+                                    ui,
+                                    &tokens,
+                                    self.settings.webcam_width == px,
+                                    label,
+                                )
+                                .clicked()
+                                {
+                                    self.settings.webcam_width = px;
+                                }
+                            }
                             ui.add(
                                 egui::Slider::new(&mut self.settings.webcam_width, 160..=640)
                                     .suffix(" px"),
                             );
                         });
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Vị trí:");
-                            egui::ComboBox::from_id_salt("webcam-pos")
-                                .selected_text(self.settings.webcam_position.label())
-                                .show_ui(ui, |ui| {
-                                    for pos in WebcamPosition::ALL {
-                                        ui.selectable_value(
-                                            &mut self.settings.webcam_position,
-                                            pos,
-                                            pos.label(),
-                                        );
-                                    }
-                                });
-                            ui.checkbox(&mut self.settings.webcam_round, "Bo tròn webcam");
+                            if self.record_source != RecordSource::WebcamOnly {
+                                ui.label("Vị trí:");
+                                egui::ComboBox::from_id_salt("webcam-pos")
+                                    .selected_text(self.settings.webcam_position.label())
+                                    .show_ui(ui, |ui| {
+                                        for pos in WebcamPosition::ALL {
+                                            ui.selectable_value(
+                                                &mut self.settings.webcam_position,
+                                                pos,
+                                                pos.label(),
+                                            );
+                                        }
+                                    });
+                            }
+                            ui.checkbox(&mut self.settings.webcam_mirror, "Lật gương");
+                            ui.checkbox(&mut self.settings.webcam_round, "Bo tròn");
+                            ui.checkbox(&mut self.settings.webcam_border, "Viền sáng");
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let preview_label = if self.webcam_preview.is_some() {
+                                "Tắt xem trước Webcam"
+                            } else {
+                                "Bật xem trước Webcam"
+                            };
+                            if ui.button(preview_label).clicked() {
+                                self.toggle_webcam_preview();
+                            }
+                            if self.webcam_preview.is_some() {
+                                ui.checkbox(
+                                    &mut self.webcam_bubble_float,
+                                    "Mở bong bóng nổi trên màn hình",
+                                );
+                            }
                         });
                     }
                 }
@@ -2236,12 +2372,29 @@ impl CaptureApp {
                 });
                 match recorder::ffmpeg_version(&self.settings.ffmpeg_path) {
                     Some(v) => ant_alert(ui, &v, tokens.success, tokens.success_bg),
-                    None => ant_alert(
-                        ui,
-                        "Chưa tìm thấy FFmpeg (cần để quay MP4/WebM/GIF)",
-                        tokens.warning,
-                        tokens.warning_bg,
-                    ),
+                    None => {
+                        ant_alert(
+                            ui,
+                            "Chưa tìm thấy FFmpeg (cần để quay MP4/WebM/GIF)",
+                            tokens.warning,
+                            tokens.warning_bg,
+                        );
+                        ui.add_space(4.0);
+                        let ctx = ui.ctx().clone();
+                        if ui
+                            .add_enabled(
+                                !self.ffmpeg_downloading,
+                                egui::Button::new(if self.ffmpeg_downloading {
+                                    "Đang tải FFmpeg…"
+                                } else {
+                                    "Tự tải FFmpeg (1-click)"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.start_download_ffmpeg(&ctx);
+                        }
+                    }
                 }
             });
 
@@ -3327,7 +3480,24 @@ impl eframe::App for CaptureApp {
             self.excluded_from_capture = true;
         }
         self.poll_events(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(200));
+        if self.webcam_preview.is_some() {
+            let (err, img) = {
+                let preview = self.webcam_preview.as_ref().unwrap();
+                (
+                    preview.error.lock().unwrap().take(),
+                    preview.latest.lock().unwrap().take(),
+                )
+            };
+            if let Some(err) = err {
+                self.set_error(err);
+            }
+            if let Some(img) = img {
+                self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", &img));
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
 
         if ui.input(|i| i.viewport().close_requested())
             && self.settings.minimize_to_tray
@@ -3435,6 +3605,60 @@ impl eframe::App for CaptureApp {
             }
             if !open {
                 self.pinned = None;
+            }
+        }
+        if self.webcam_bubble_float
+            && let Some(tex) = self.webcam_preview_tex.clone()
+        {
+            let mut keep_open = true;
+            let bubble_size = (self.settings.webcam_width as f32).clamp(180.0, 340.0);
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("phudong-webcam-bubble"),
+                egui::ViewportBuilder::default()
+                    .with_title("Webcam Preview — PhuDong")
+                    .with_inner_size([bubble_size, bubble_size + 28.0])
+                    .with_decorations(false)
+                    .with_always_on_top(),
+                |ui, _class| {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::default()
+                                .fill(tokens.bg_container)
+                                .stroke(Stroke::new(1.5, tokens.primary_border))
+                                .corner_radius(CornerRadius::same(12)),
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let drag = ui.add(
+                                    egui::Label::new(
+                                        RichText::new("⋮⋮ Webcam")
+                                            .small()
+                                            .strong()
+                                            .color(tokens.primary),
+                                    )
+                                    .sense(Sense::drag()),
+                                );
+                                if drag.drag_started() {
+                                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("×").clicked() {
+                                            keep_open = false;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.image((tex.id(), Vec2::splat(bubble_size - 8.0)));
+                            if ui.input(|i| i.viewport().close_requested()) {
+                                keep_open = false;
+                            }
+                        });
+                },
+            );
+            if !keep_open {
+                self.webcam_bubble_float = false;
             }
         }
 

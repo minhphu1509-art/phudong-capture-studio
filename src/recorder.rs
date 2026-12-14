@@ -1,7 +1,8 @@
 use crate::geometry::Rect;
 use crate::settings::{VideoFormat, VideoQuality, WebcamPosition};
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use image::RgbaImage;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,9 @@ pub struct RecordConfig {
     pub webcam_width: u32,
     pub webcam_position: WebcamPosition,
     pub webcam_round: bool,
+    pub webcam_mirror: bool,
+    pub webcam_border: bool,
+    pub webcam_only: bool,
     pub cursor_highlight: bool,
 }
 
@@ -322,13 +326,24 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     if let Some(wi) = webcam_index {
         let w = cfg.webcam_width.max(160);
         let pos = cfg.webcam_position.overlay_expr();
+        let flip = if cfg.webcam_mirror { "hflip," } else { "" };
         let cam_chain = if cfg.webcam_round {
+            if cfg.webcam_border {
+                format!(
+                    "[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba,geq=r='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,r(X,Y))':g='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,g(X,Y))':b='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,b(X,Y))':a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[cam]",
+                    cfg.fps
+                )
+            } else {
+                format!(
+                    "[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[cam]",
+                    cfg.fps
+                )
+            }
+        } else {
             format!(
-                "[{wi}:v]scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[cam]",
+                "[{wi}:v]{flip}scale={w}:-2:flags=lanczos,fps={}[cam]",
                 cfg.fps
             )
-        } else {
-            format!("[{wi}:v]scale={w}:-2:flags=lanczos,fps={}[cam]", cfg.fps)
         };
         let filter = format!("[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto[v]");
         cmd.args(["-filter_complex", &filter, "-map", "[v]"]);
@@ -390,7 +405,11 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
     );
     let output = cfg.output.clone();
     let thread = std::thread::spawn(move || -> Result<PathBuf> {
-        record_loop(cfg, ffmpeg, stop2, paused2, stats2, paused_total2)
+        if cfg.webcam_only {
+            record_webcam_only_loop(cfg, ffmpeg, stop2, stats2)
+        } else {
+            record_loop(cfg, ffmpeg, stop2, paused2, stats2, paused_total2)
+        }
     });
     Ok(RecorderHandle {
         stop,
@@ -574,6 +593,271 @@ fn record_loop(
     result
 }
 
+fn record_webcam_only_loop(
+    cfg: RecordConfig,
+    ffmpeg: PathBuf,
+    stop: Arc<AtomicBool>,
+    stats: Arc<Mutex<RecordStats>>,
+) -> Result<PathBuf> {
+    let device = cfg
+        .webcam_device
+        .as_ref()
+        .filter(|d| !d.trim().is_empty())
+        .context("Chưa chọn thiết bị Webcam để quay")?
+        .clone();
+    if let Some(parent) = cfg.output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
+    #[cfg(target_os = "windows")]
+    cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+    #[cfg(not(target_os = "windows"))]
+    cmd.args(["-f", "v4l2", "-i", &device]);
+
+    let has_audio = cfg.audio_device.is_some() && cfg.format != VideoFormat::Gif;
+    if let Some(aud) = &cfg.audio_device
+        && cfg.format != VideoFormat::Gif
+    {
+        #[cfg(target_os = "windows")]
+        cmd.args(["-f", "dshow", "-i", &format!("audio={aud}")]);
+        #[cfg(not(target_os = "windows"))]
+        cmd.args(["-f", "pulse", "-i", aud]);
+    }
+
+    let flip = if cfg.webcam_mirror { "hflip," } else { "" };
+    if cfg.format == VideoFormat::Gif {
+        let vf = format!(
+            "{flip}fps={},scale=min(960\\,iw):-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a",
+            cfg.fps.min(20)
+        );
+        cmd.args(["-vf", &vf]);
+    } else {
+        let vf = format!("{flip}pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1,format=yuv420p");
+        cmd.args(["-vf", &vf]);
+    }
+
+    let hw_encoder = if cfg.use_hw_encoder && cfg.format == VideoFormat::Mp4 {
+        detect_hw_h264_encoder(&ffmpeg)
+    } else {
+        None
+    };
+    cmd.args(encoder_args(&cfg, hw_encoder));
+    if has_audio {
+        match cfg.format {
+            VideoFormat::Mp4 => {
+                cmd.args(["-c:a", "aac", "-b:a", "160k"]);
+            }
+            VideoFormat::WebM => {
+                cmd.args(["-c:a", "libopus", "-b:a", "128k"]);
+            }
+            VideoFormat::Gif => {}
+        }
+    }
+    cmd.arg(&cfg.output)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().context("Không khởi động được FFmpeg quay Webcam")?;
+    let mut stdin = child.stdin.take();
+    {
+        let mut s = stats.lock().unwrap();
+        s.width = 1280;
+        s.height = 720;
+    }
+    let mut ticks = 0u64;
+    while !stop.load(Ordering::Relaxed) {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        ticks += 1;
+        stats.lock().unwrap().frames = ticks * cfg.fps.max(1) as u64 / 10;
+    }
+    // Gracefully signal FFmpeg to finalize the file (`q` on stdin).
+    if let Some(mut s) = stdin.take() {
+        let _ = s.write_all(b"q\n");
+        let _ = s.flush();
+    }
+    let out = child
+        .wait_with_output()
+        .context("FFmpeg không kết thúc được")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !cfg.output.exists() || std::fs::metadata(&cfg.output).map(|m| m.len()).unwrap_or(0) == 0
+        {
+            bail!("Quay Webcam thất bại: {}", err.lines().last().unwrap_or(""));
+        }
+    }
+    let size = std::fs::metadata(&cfg.output).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        bail!("File video Webcam rỗng, quay chưa thành công");
+    }
+    Ok(cfg.output)
+}
+
+/// Live webcam preview powered by FFmpeg rawvideo RGBA pipe.
+pub struct WebcamPreviewHandle {
+    stop: Arc<AtomicBool>,
+    pub latest: Arc<Mutex<Option<RgbaImage>>>,
+    pub error: Arc<Mutex<Option<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WebcamPreviewHandle {
+    pub fn start(
+        ffmpeg_configured: &str,
+        device: String,
+        mirror: bool,
+        round: bool,
+        border: bool,
+    ) -> Result<Self> {
+        let ffmpeg = find_ffmpeg(ffmpeg_configured).context("Chưa tìm thấy FFmpeg để xem trước Webcam")?;
+        if device.trim().is_empty() {
+            bail!("Chưa chọn thiết bị Webcam");
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let latest = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(None));
+        let (stop2, latest2, error2) = (stop.clone(), latest.clone(), error.clone());
+        let thread = std::thread::spawn(move || {
+            let size = 260u32;
+            let flip = if mirror { "hflip," } else { "" };
+            let vf = format!(
+                "{flip}scale={size}:{size}:force_original_aspect_ratio=increase:flags=bilinear,crop={size}:{size}"
+            );
+            let mut cmd = Command::new(&ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error"]);
+            #[cfg(target_os = "windows")]
+            cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+            #[cfg(not(target_os = "windows"))]
+            cmd.args(["-f", "v4l2", "-i", &device]);
+            cmd.args([
+                "-vf",
+                &vf,
+                "-r",
+                "20",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let Ok(mut child) = cmd.spawn() else {
+                *error2.lock().unwrap() = Some("Không khởi động được luồng xem trước Webcam".into());
+                return;
+            };
+            let Some(mut stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                return;
+            };
+            let frame_bytes = (size * size * 4) as usize;
+            let mut buf = vec![0u8; frame_bytes];
+            let half = size as f32 / 2.0;
+            let r_outer = half - 1.0;
+            let r_inner = r_outer - 3.5;
+            while !stop2.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let mut frame = buf.clone();
+                if round {
+                    for y in 0..size {
+                        for x in 0..size {
+                            let dx = x as f32 + 0.5 - half;
+                            let dy = y as f32 + 0.5 - half;
+                            let d = (dx * dx + dy * dy).sqrt();
+                            let idx = ((y * size + x) * 4) as usize;
+                            if d > r_outer {
+                                frame[idx + 3] = 0;
+                            } else if border && d >= r_inner {
+                                frame[idx] = 22;
+                                frame[idx + 1] = 119;
+                                frame[idx + 2] = 255;
+                                frame[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                if let Some(img) = RgbaImage::from_raw(size, size, frame) {
+                    *latest2.lock().unwrap() = Some(img);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        Ok(Self {
+            stop,
+            latest,
+            error,
+            thread: Some(thread),
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Download FFmpeg essentials automatically on Windows and extract `ffmpeg.exe`.
+pub fn download_ffmpeg(dest_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)?;
+    let target = dest_dir.join("ffmpeg.exe");
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; \
+             $zip = Join-Path $env:TEMP 'phudong-ffmpeg.zip'; \
+             $tmp = Join-Path $env:TEMP 'phudong-ffmpeg-extract'; \
+             if (Test-Path $tmp) {{ Remove-Item $tmp -Recurse -Force }}; \
+             Invoke-WebRequest -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip -UseBasicParsing; \
+             Expand-Archive -Path $zip -DestinationPath $tmp -Force; \
+             $exe = Get-ChildItem $tmp -Filter 'ffmpeg.exe' -Recurse | Select-Object -First 1; \
+             if (-not $exe) {{ throw 'Khong tim thay ffmpeg.exe trong goi tai ve' }}; \
+             Copy-Item $exe.FullName '{}' -Force; \
+             Remove-Item $zip -Force -ErrorAction SilentlyContinue; \
+             Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue",
+            target.display()
+        );
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().context("Không chạy được PowerShell để tải FFmpeg")?;
+        if !out.status.success() {
+            bail!(
+                "Tải FFmpeg thất bại: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        if !target.exists() {
+            bail!("Không tìm thấy ffmpeg.exe sau khi giải nén");
+        }
+        Ok(target)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target;
+        bail!("Tự động tải FFmpeg chỉ hỗ trợ trên Windows. Hãy cài ffmpeg qua trình quản lý gói.");
+    }
+}
+
 /// Lossless quick trim using FFmpeg stream copy (`-c copy`).
 pub fn trim_video(
     ffmpeg_configured: &str,
@@ -679,6 +963,9 @@ mod tests {
             webcam_width: 320,
             webcam_position: WebcamPosition::BottomRight,
             webcam_round: true,
+            webcam_mirror: true,
+            webcam_border: true,
+            webcam_only: false,
             cursor_highlight: true,
         }
     }

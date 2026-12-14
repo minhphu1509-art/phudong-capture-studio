@@ -155,6 +155,9 @@ fn run_cli(args: &[String]) -> anyhow::Result<bool> {
             webcam_width: settings.webcam_width,
             webcam_position: settings.webcam_position,
             webcam_round: settings.webcam_round,
+            webcam_mirror: settings.webcam_mirror,
+            webcam_border: settings.webcam_border,
+            webcam_only: false,
             cursor_highlight: settings.cursor_highlight,
         })?;
         std::thread::sleep(Duration::from_secs(seconds));
