@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageFormat {
@@ -130,12 +130,26 @@ impl WebcamPosition {
     ];
 }
 
+fn default_output_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|d| d.picture_dir().map(|p| p.join("PhuDong Capture")))
+        .unwrap_or_else(|| PathBuf::from("PhuDong Capture"))
+}
+
+fn default_video_output_dir() -> PathBuf {
+    directories::UserDirs::new()
+        .and_then(|d| d.video_dir().map(|p| p.join("PhuDong Capture")))
+        .unwrap_or_else(default_output_dir)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(default)]
     pub settings_version: u32,
     pub output_dir: PathBuf,
+    #[serde(default = "default_video_output_dir")]
+    pub video_output_dir: PathBuf,
     pub image_format: ImageFormat,
     pub jpeg_quality: u8,
     pub filename_pattern: String,
@@ -183,12 +197,12 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let output_dir = directories::UserDirs::new()
-            .and_then(|d| d.picture_dir().map(|p| p.join("PhuDong Capture")))
-            .unwrap_or_else(|| PathBuf::from("PhuDong Capture"));
+        let output_dir = default_output_dir();
+        let video_output_dir = default_video_output_dir();
         Self {
             settings_version: 2,
             output_dir,
+            video_output_dir,
             image_format: ImageFormat::Png,
             jpeg_quality: 96,
             filename_pattern: "PhuDong_{date}_{time}".into(),
@@ -287,7 +301,7 @@ impl Settings {
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;
         Ok(())
     }
-    pub fn output_path(&self, kind: &str, extension: &str) -> PathBuf {
+    fn build_output_path(&self, dir: &Path, kind: &str, extension: &str) -> PathBuf {
         let now = chrono::Local::now();
         let mut name = self
             .filename_pattern
@@ -301,13 +315,24 @@ impl Settings {
             .chars()
             .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
             .collect();
-        let mut path = self.output_dir.join(format!("{safe}.{extension}"));
+        let mut path = dir.join(format!("{safe}.{extension}"));
         let mut i = 2;
         while path.exists() {
-            path = self.output_dir.join(format!("{safe}_{i}.{extension}"));
+            path = dir.join(format!("{safe}_{i}.{extension}"));
             i += 1;
         }
         path
+    }
+    pub fn output_path(&self, kind: &str, extension: &str) -> PathBuf {
+        self.build_output_path(&self.output_dir, kind, extension)
+    }
+    pub fn video_output_path(&self, kind: &str, extension: &str) -> PathBuf {
+        let dir = if self.video_output_dir.as_os_str().is_empty() {
+            &self.output_dir
+        } else {
+            &self.video_output_dir
+        };
+        self.build_output_path(dir, kind, extension)
     }
 }
 
@@ -337,5 +362,18 @@ mod tests {
         assert_eq!(s.jpeg_quality, 96);
         assert_eq!(s.video_quality, VideoQuality::Sharp);
         assert!(!s.migrate());
+    }
+
+    #[test]
+    fn video_output_dir_defaults_and_falls_back_when_empty() {
+        let s: Settings = serde_json::from_str(r#"{"output_dir":"C:\\Pics"}"#).unwrap();
+        assert!(!s.video_output_dir.as_os_str().is_empty());
+        let vp = s.video_output_path("video", "mp4");
+        assert_eq!(vp.parent(), Some(s.video_output_dir.as_path()));
+
+        let mut s2 = s;
+        s2.video_output_dir = PathBuf::new();
+        let vp2 = s2.video_output_path("video", "mp4");
+        assert_eq!(vp2.parent(), Some(s2.output_dir.as_path()));
     }
 }

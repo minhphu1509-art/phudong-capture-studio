@@ -132,7 +132,9 @@ fn run_cli(args: &[String]) -> anyhow::Result<bool> {
         });
         let output = arg_value(args, "--output")
             .map(PathBuf::from)
-            .unwrap_or_else(|| settings.output_path("record", settings.video_format.extension()));
+            .unwrap_or_else(|| {
+                settings.video_output_path("record", settings.video_format.extension())
+            });
         let handle = recorder::start_recording(RecordConfig {
             monitor_index: monitor,
             monitor_origin: origin,

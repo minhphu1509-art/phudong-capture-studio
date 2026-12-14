@@ -88,6 +88,27 @@ impl RecorderHandle {
     }
 }
 
+impl Drop for RecorderHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+    }
+}
+
+fn wait_child_with_timeout(child: &mut Child, timeout: Duration) -> Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().context("Không kiểm tra được trạng thái FFmpeg")? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return child.wait().context("FFmpeg không kết thúc được sau khi buộc dừng");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -664,18 +685,18 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     let mut input_index = 1usize;
     let mut audio_indices: Vec<usize> = Vec::new();
     let mut webcam_index = None;
-    if let Some(device) = &cfg.webcam_device {
+    if let Some(device) = cfg.webcam_device.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         #[cfg(target_os = "windows")]
-        cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+        cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("video={device}")]);
         #[cfg(not(target_os = "windows"))]
         cmd.args(["-f", "v4l2", "-i", device]);
         webcam_index = Some(input_index);
         input_index += 1;
     }
     for dev in [&cfg.audio_device, &cfg.audio_device_2] {
-        if let Some(device) = dev {
+        if let Some(device) = dev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             #[cfg(target_os = "windows")]
-            cmd.args(["-f", "dshow", "-i", &format!("audio={device}")]);
+            cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("audio={device}")]);
             #[cfg(not(target_os = "windows"))]
             cmd.args(["-f", "pulse", "-i", device]);
             audio_indices.push(input_index);
@@ -694,15 +715,23 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         let w = cfg.webcam_width.max(160);
         let pos = cfg.webcam_position.overlay_expr();
         let flip = if cfg.webcam_mirror { "hflip," } else { "" };
+        // Build circular mask (and optional border ring) as 1-frame static images so `geq`
+        // evaluates once at startup instead of per-pixel on every video frame.
         let cam_chain = if cfg.webcam_round {
+            let mask = format!(
+                "color=c=white:s={w}x{w}:r=1,trim=end_frame=1,format=gray,geq=lum='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[mask]"
+            );
             if cfg.webcam_border {
+                let ring = format!(
+                    "color=c=black@0:s={w}x{w}:r=1,trim=end_frame=1,format=rgba,geq=r=255:g=255:b=255:a='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4))*lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[ring]"
+                );
                 format!(
-                    "[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba,geq=r='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,r(X,Y))':g='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,g(X,Y))':b='if(gt((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2-4)*(min(W,H)/2-4)),255,b(X,Y))':a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[cam]",
+                    "{mask};{ring};[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba[cam0];[cam0][mask]alphamerge[cam1];[cam1][ring]overlay=0:0:shortest=0[cam]",
                     cfg.fps
                 )
             } else {
                 format!(
-                    "[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte((X-W/2)*(X-W/2)+(Y-H/2)*(Y-H/2),(min(W,H)/2)*(min(W,H)/2)),255,0)'[cam]",
+                    "{mask};[{wi}:v]{flip}scale={w}:{w}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{w},fps={},format=rgba[cam0];[cam0][mask]alphamerge[cam]",
                     cfg.fps
                 )
             }
@@ -712,7 +741,16 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
                 cfg.fps
             )
         };
-        filter_parts.push(format!("[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto[v]"));
+        if cfg.format == VideoFormat::Gif {
+            filter_parts.push(format!(
+                "[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto:shortest=1:eof_action=endall,fps={},scale=min(1280\\,iw):-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=256:stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a:diff_mode=rectangle[v]",
+                cfg.fps.min(20)
+            ));
+        } else {
+            filter_parts.push(format!(
+                "[0:v]{even}[base];{cam_chain};[base][cam]overlay={pos}:format=auto:shortest=1:eof_action=endall[v]"
+            ));
+        }
         video_map = "[v]".into();
     } else if cfg.format == VideoFormat::Gif {
         filter_parts.push(format!(
@@ -724,11 +762,13 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         filter_parts.push(format!("[0:v]{even}[v]"));
         video_map = "[v]".into();
     }
-    let audio_map: Option<String> = if audio_indices.len() >= 2 {
+    let audio_map: Option<String> = if cfg.format == VideoFormat::Gif {
+        None
+    } else if audio_indices.len() >= 2 {
         let a0 = audio_indices[0];
         let a1 = audio_indices[1];
         filter_parts.push(format!(
-            "[{a0}:a][{a1}:a]amix=inputs=2:duration=longest:dropout_transition=2[aout]"
+            "[{a0}:a][{a1}:a]amix=inputs=2:duration=shortest:dropout_transition=2[aout]"
         ));
         Some("[aout]".into())
     } else {
@@ -836,31 +876,48 @@ fn record_loop(
     recorder.start().context("Không bắt đầu quay được")?;
 
     let result = (|| -> Result<PathBuf> {
-        // Wait for the first frame to learn exact dimensions.
-        let first = loop {
+        // Wait briefly for the first xcap frame; if the desktop is completely static,
+        // fall back to a snapshot of the monitor so recording starts immediately.
+        let wait_deadline = Instant::now() + Duration::from_millis(1500);
+        #[allow(unused_mut)]
+        let (mut width, mut height, mut latest) = loop {
             if stop.load(Ordering::Relaxed) {
                 bail!("Đã hủy quay trước khung hình đầu tiên");
             }
-            match frames.recv_timeout(Duration::from_secs(5)) {
-                Ok(f) if !f.raw.is_empty() => break f,
+            match frames.recv_timeout(Duration::from_millis(150)) {
+                Ok(f) if !f.raw.is_empty() => break (f.width, f.height, f.raw),
                 Ok(_) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= wait_deadline {
+                        let snap = crate::capture::normalize_capture_alpha(
+                            monitor
+                                .capture_image()
+                                .context("Không chụp được khung hình đầu tiên của màn hình")?,
+                        );
+                        let img = if let Some(r) = cfg.region {
+                            crate::capture::crop_image(&snap, r)?
+                        } else {
+                            snap
+                        };
+                        break (img.width(), img.height(), img.into_raw());
+                    }
+                }
                 Err(e) => bail!(
                     "Không nhận được khung hình màn hình: {e}. Hãy di chuyển một cửa sổ hoặc thử lại."
                 ),
             }
         };
-        #[allow(unused_mut)]
-        let (mut width, mut height) = (first.width, first.height);
-        let mut latest = first.raw;
         // On non-Windows/macOS the recorder returns the full monitor; crop here.
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         if let Some(r) = cfg.region {
-            let img = image::RgbaImage::from_raw(width, height, latest.clone())
-                .context("Khung hình không hợp lệ")?;
-            let cropped = crate::capture::crop_image(&img, r)?;
-            width = cropped.width();
-            height = cropped.height();
-            latest = cropped.into_raw();
+            if width != r.width || height != r.height {
+                let img = image::RgbaImage::from_raw(width, height, latest.clone())
+                    .context("Khung hình không hợp lệ")?;
+                let cropped = crate::capture::crop_image(&img, r)?;
+                width = cropped.width();
+                height = cropped.height();
+                latest = cropped.into_raw();
+            }
         }
         {
             let mut s = stats.lock().unwrap();
@@ -1084,7 +1141,7 @@ fn record_loop(
         }
         drop(tx_write);
         let _ = writer_thread.join();
-        let status = child.wait().context("FFmpeg không kết thúc được")?;
+        let status = wait_child_with_timeout(&mut child, Duration::from_secs(12))?;
         let stderr_text = stderr_handle
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
@@ -1129,18 +1186,21 @@ fn record_webcam_only_loop(
     let mut cmd = hidden_command(&ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     #[cfg(target_os = "windows")]
-    cmd.args(["-thread_queue_size", "64", "-f", "dshow", "-i", &format!("video={device}")]);
+    cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("video={device}")]);
     #[cfg(not(target_os = "windows"))]
-    cmd.args(["-thread_queue_size", "64", "-f", "v4l2", "-i", &device]);
+    cmd.args(["-f", "v4l2", "-i", &device]);
 
-    let has_audio = cfg.audio_device.is_some() && cfg.format != VideoFormat::Gif;
-    if let Some(aud) = &cfg.audio_device
-        && cfg.format != VideoFormat::Gif
-    {
+    let audio_dev = cfg
+        .audio_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && cfg.format != VideoFormat::Gif);
+    let has_audio = audio_dev.is_some();
+    if let Some(aud) = audio_dev {
         #[cfg(target_os = "windows")]
-        cmd.args(["-thread_queue_size", "512", "-f", "dshow", "-i", &format!("audio={aud}")]);
+        cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("audio={aud}")]);
         #[cfg(not(target_os = "windows"))]
-        cmd.args(["-thread_queue_size", "512", "-f", "pulse", "-i", aud]);
+        cmd.args(["-f", "pulse", "-i", aud]);
     }
 
     let flip = if cfg.webcam_mirror { "hflip," } else { "" };
@@ -1204,7 +1264,7 @@ fn record_webcam_only_loop(
         let _ = s.write_all(b"q\n");
         let _ = s.flush();
     }
-    let status = child.wait().context("FFmpeg không kết thúc được")?;
+    let status = wait_child_with_timeout(&mut child, Duration::from_secs(10))?;
     let err = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -1224,6 +1284,7 @@ fn record_webcam_only_loop(
 /// Live webcam preview powered by FFmpeg rawvideo RGBA pipe.
 pub struct WebcamPreviewHandle {
     stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
     pub latest: Arc<Mutex<Option<RgbaImage>>>,
     pub error: Arc<Mutex<Option<String>>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -1238,13 +1299,20 @@ impl WebcamPreviewHandle {
         border: bool,
     ) -> Result<Self> {
         let ffmpeg = find_ffmpeg(ffmpeg_configured).context("Chưa tìm thấy FFmpeg để xem trước Webcam")?;
-        if device.trim().is_empty() {
+        let device = device.trim().to_string();
+        if device.is_empty() {
             bail!("Chưa chọn thiết bị Webcam");
         }
         let stop = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let latest = Arc::new(Mutex::new(None));
         let error = Arc::new(Mutex::new(None));
-        let (stop2, latest2, error2) = (stop.clone(), latest.clone(), error.clone());
+        let (stop2, child2, latest2, error2) = (
+            stop.clone(),
+            child_slot.clone(),
+            latest.clone(),
+            error.clone(),
+        );
         let thread = std::thread::spawn(move || {
             let size = 260u32;
             let flip = if mirror { "hflip," } else { "" };
@@ -1254,7 +1322,7 @@ impl WebcamPreviewHandle {
             let mut cmd = hidden_command(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error"]);
             #[cfg(target_os = "windows")]
-            cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+            cmd.args(["-f", "dshow", "-rtbufsize", "50M", "-i", &format!("video={device}")]);
             #[cfg(not(target_os = "windows"))]
             cmd.args(["-f", "v4l2", "-i", &device]);
             cmd.args([
@@ -1270,22 +1338,38 @@ impl WebcamPreviewHandle {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
             let Ok(mut child) = cmd.spawn() else {
                 *error2.lock().unwrap() = Some("Không khởi động được luồng xem trước Webcam".into());
                 return;
             };
             let Some(mut stdout) = child.stdout.take() else {
                 let _ = child.kill();
+                let _ = child.wait();
                 return;
             };
+            let stderr_handle = child.stderr.take().map(|mut stderr| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = stderr.read_to_end(&mut buf);
+                    String::from_utf8_lossy(&buf).into_owned()
+                })
+            });
+            if stop2.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            *child2.lock().unwrap() = Some(child);
             let frame_bytes = (size * size * 4) as usize;
             let mut buf = vec![0u8; frame_bytes];
             let half = size as f32 / 2.0;
             let r_outer = half - 1.0;
             let r_inner = r_outer - 3.5;
+            let mut read_failed = false;
             while !stop2.load(Ordering::Relaxed) {
                 if stdout.read_exact(&mut buf).is_err() {
+                    read_failed = true;
                     break;
                 }
                 let mut frame = buf.clone();
@@ -1311,19 +1395,58 @@ impl WebcamPreviewHandle {
                     *latest2.lock().unwrap() = Some(img);
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if let Some(mut c) = child2.lock().unwrap().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            let stderr_text = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if read_failed && !stop2.load(Ordering::Relaxed) {
+                let lower = stderr_text.to_lowercase();
+                let msg = if lower.contains("could not run graph") || lower.contains("already in use") {
+                    format!(
+                        "Không mở được Webcam '{device}': thiết bị đang được ứng dụng khác sử dụng."
+                    )
+                } else if let Some(last) = stderr_text.lines().rev().find(|l| !l.trim().is_empty()) {
+                    format!("Không mở được Webcam '{device}': {}", last.trim())
+                } else {
+                    format!("Không mở được Webcam '{device}'")
+                };
+                *error2.lock().unwrap() = Some(msg);
+            }
         });
         Ok(Self {
             stop,
+            child: child_slot,
             latest,
             error,
             thread: Some(thread),
         })
     }
 
+    fn kill_child(&self) {
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut c) = guard.take()
+        {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.kill_child();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for WebcamPreviewHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.kill_child();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1535,5 +1658,69 @@ mod tests {
         let (v2, a2) = parse_dshow_devices(legacy);
         assert_eq!(v2, vec!["Integrated Webcam"]);
         assert_eq!(a2, vec!["Internal Mic"]);
+    }
+
+    #[test]
+    #[ignore = "requires live desktop, webcam, mic, and FFmpeg on Windows"]
+    fn live_recording_and_webcam_preview_smoke() {
+        let ffmpeg = r"C:\Users\minhp\AppData\Local\Programs\PhuDong Capture Studio\tools\ffmpeg.exe";
+        let (vdevs, adevs) = list_dshow_devices(ffmpeg).expect("list_dshow_devices");
+        assert!(!vdevs.is_empty(), "expected at least one webcam");
+        let cam = vdevs[0].clone();
+        let mic = adevs.first().cloned();
+
+        // 1. Live webcam preview start -> receive frame -> clean stop releasing device.
+        let preview = WebcamPreviewHandle::start(ffmpeg, cam.clone(), true, true, true)
+            .expect("WebcamPreviewHandle::start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(err) = preview.error.lock().unwrap().clone() {
+                panic!("WebcamPreviewHandle error: {err}");
+            }
+            if preview.latest.lock().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            preview.latest.lock().unwrap().is_some(),
+            "WebcamPreviewHandle produced no frames"
+        );
+        preview.stop();
+
+        let tmp = std::env::temp_dir().join("phudong-live-test");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 2. Screen + Webcam (round + border) + Audio.
+        let out_screen = tmp.join("live_screen_cam_audio.mp4");
+        let _ = std::fs::remove_file(&out_screen);
+        let mut cfg = config(VideoFormat::Mp4, VideoQuality::Compact);
+        cfg.ffmpeg_path = ffmpeg.to_string();
+        cfg.output = out_screen.clone();
+        cfg.webcam_device = Some(cam.clone());
+        cfg.audio_device = mic.clone();
+        cfg.webcam_width = 280;
+        let handle = start_recording(cfg).expect("start_recording screen+cam+audio");
+        std::thread::sleep(Duration::from_secs(2));
+        let saved = handle.stop().expect("stop screen+cam+audio");
+        let sz = std::fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
+        assert!(sz > 10_000, "screen+cam+audio mp4 too small: {sz} bytes");
+        let _ = std::fs::remove_file(&saved);
+
+        // 3. Webcam-only + Audio.
+        let out_cam = tmp.join("live_webcam_only.mp4");
+        let _ = std::fs::remove_file(&out_cam);
+        let mut cfg2 = config(VideoFormat::Mp4, VideoQuality::Compact);
+        cfg2.ffmpeg_path = ffmpeg.to_string();
+        cfg2.output = out_cam.clone();
+        cfg2.webcam_device = Some(cam);
+        cfg2.audio_device = mic;
+        cfg2.webcam_only = true;
+        let handle2 = start_recording(cfg2).expect("start_recording webcam_only");
+        std::thread::sleep(Duration::from_secs(2));
+        let saved2 = handle2.stop().expect("stop webcam_only");
+        let sz2 = std::fs::metadata(&saved2).map(|m| m.len()).unwrap_or(0);
+        assert!(sz2 > 10_000, "webcam_only mp4 too small: {sz2} bytes");
+        let _ = std::fs::remove_file(&saved2);
     }
 }

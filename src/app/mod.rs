@@ -165,6 +165,8 @@ pub struct CaptureApp {
     trim_gif_fps: u32,
     video_tool_busy: bool,
     compact_bar: bool,
+    auto_collapse_on_record: bool,
+    last_recorded_video: Option<PathBuf>,
     app_icon: Option<TextureHandle>,
     quitting: bool,
     excluded_from_capture: bool,
@@ -249,6 +251,8 @@ impl CaptureApp {
             trim_gif_fps: 12,
             video_tool_busy: false,
             compact_bar: false,
+            auto_collapse_on_record: true,
+            last_recorded_video: None,
             app_icon,
             quitting: false,
             excluded_from_capture: false,
@@ -593,29 +597,7 @@ impl CaptureApp {
                     }
                     ui.separator();
 
-                    // Quick Screenshot controls
-                    if ant_primary_button(ui, &tokens, "Chụp vùng", Vec2::new(82.0, 30.0)).clicked()
-                    {
-                        self.start_region(&ctx, OverlayPurpose::Screenshot);
-                    }
-                    if ui.button("Toàn màn").clicked() {
-                        self.capture_full(&ctx, false);
-                    }
-                    if ui.button("Cửa sổ").clicked() {
-                        self.spawn_capture(
-                            &ctx,
-                            0,
-                            "Cửa sổ đang hoạt động",
-                            capture::capture_focused_window,
-                        );
-                    }
-                    if ui.button("Cuộn").clicked() {
-                        self.start_region(&ctx, OverlayPurpose::Scroll);
-                    }
-
-                    ui.separator();
-
-                    // Quick Video Recording controls
+                    // When actively recording, show focused recording controls
                     if let Some((is_paused, elapsed)) = rec_info {
                         ant_tag(
                             ui,
@@ -635,7 +617,15 @@ impl CaptureApp {
                         {
                             r.toggle_pause();
                         }
-                        if ant_danger_button(ui, &tokens, "Dừng", Vec2::new(56.0, 30.0)).clicked()
+                        if ui
+                            .button("Chụp")
+                            .on_hover_text("Chụp ảnh nhanh khi đang quay")
+                            .clicked()
+                        {
+                            self.capture_snapshot_while_recording(&ctx);
+                        }
+                        if ant_danger_button(ui, &tokens, "Dừng & Lưu", Vec2::new(92.0, 30.0))
+                            .clicked()
                         {
                             self.stop_recording(&ctx);
                         }
@@ -655,7 +645,49 @@ impl CaptureApp {
                         if ui.button("Hủy").clicked() {
                             self.pending_record = None;
                         }
+                    } else if let Some(saved_path) = self.last_recorded_video.clone() {
+                        ant_tag(ui, "Đã lưu video", tokens.success, tokens.success_bg);
+                        let fname = saved_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| saved_path.display().to_string());
+                        ui.label(RichText::new(fname).small().color(tokens.text_secondary))
+                            .on_hover_text(saved_path.display().to_string());
+                        if ui.button("Mở video").clicked() {
+                            let _ = open::that(&saved_path);
+                        }
+                        if ui.button("Mở thư mục").clicked()
+                            && let Some(parent) = saved_path.parent()
+                        {
+                            let _ = open::that(parent);
+                        }
+                        if ui.button("×").on_hover_text("Đóng thông báo").clicked() {
+                            self.last_recorded_video = None;
+                        }
                     } else {
+                        // Quick Screenshot controls
+                        if ant_primary_button(ui, &tokens, "Chụp vùng", Vec2::new(82.0, 30.0))
+                            .clicked()
+                        {
+                            self.start_region(&ctx, OverlayPurpose::Screenshot);
+                        }
+                        if ui.button("Toàn màn").clicked() {
+                            self.capture_full(&ctx, false);
+                        }
+                        if ui.button("Cửa sổ").clicked() {
+                            self.spawn_capture(
+                                &ctx,
+                                0,
+                                "Cửa sổ đang hoạt động",
+                                capture::capture_focused_window,
+                            );
+                        }
+                        if ui.button("Cuộn").clicked() {
+                            self.start_region(&ctx, OverlayPurpose::Scroll);
+                        }
+
+                        ui.separator();
+
                         if ant_danger_button(ui, &tokens, "REC Quay", Vec2::new(82.0, 30.0))
                             .clicked()
                         {
@@ -694,12 +726,32 @@ impl CaptureApp {
             });
     }
 
+    fn capture_snapshot_while_recording(&mut self, ctx: &egui::Context) {
+        let idx = self.selected_monitor;
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            match capture::capture_monitor(idx) {
+                Ok(img) => {
+                    let _ = tx.send(AppEvent::Captured(img, "Ảnh khi đang quay".into()));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Error(format!("{e:#}")));
+                }
+            }
+            ctx2.request_repaint();
+        });
+    }
+
     fn on_captured(&mut self, ctx: &egui::Context, image: RgbaImage, source: String) {
-        if self.compact_bar && self.settings.open_editor_after_capture {
-            self.exit_compact_bar(ctx);
+        let is_recording = self.recorder.is_some();
+        if !is_recording {
+            if self.compact_bar && self.settings.open_editor_after_capture {
+                self.exit_compact_bar(ctx);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.current_image = Some(image);
         self.current_source = source.clone();
         self.annotations.clear();
@@ -715,7 +767,7 @@ impl CaptureApp {
         self.cached_adjusted = None;
         self.preview_dirty = true;
         self.history_loaded = false;
-        if self.settings.open_editor_after_capture {
+        if !is_recording && self.settings.open_editor_after_capture {
             self.page = Page::Editor;
         }
         let mut notes = Vec::new();
@@ -725,7 +777,7 @@ impl CaptureApp {
                 Err(e) => notes.push(format!("clipboard lỗi: {e}")),
             }
         }
-        if self.settings.save_after_capture {
+        if self.settings.save_after_capture || is_recording {
             match self.export_to_file() {
                 Ok(path) => notes.push(format!("đã lưu {}", path.display())),
                 Err(e) => notes.push(format!("lưu lỗi: {e:#}")),
@@ -905,11 +957,27 @@ impl CaptureApp {
         self.webcam_bubble_float = false;
     }
 
-    fn toggle_webcam_preview(&mut self) {
+    fn toggle_webcam_preview(&mut self, ctx: &egui::Context) {
         if self.webcam_preview.is_some() {
             self.stop_webcam_preview();
             self.set_status("Đã tắt xem trước Webcam");
             return;
+        }
+        if self.recorder.is_some() || self.starting_record {
+            self.set_error("Đang quay video, không thể bật xem trước Webcam lúc này.");
+            return;
+        }
+        if self.settings.webcam_device.trim().is_empty() {
+            if let Some(first) = self.video_devices.first().cloned() {
+                self.settings.webcam_device = first;
+                let _ = self.settings.save();
+            } else {
+                self.refresh_dshow_devices(ctx);
+                self.set_error(
+                    "Chưa tìm thấy thiết bị Webcam. Đang quét lại thiết bị… Vui lòng bấm lại sau vài giây.",
+                );
+                return;
+            }
         }
         let dev = self.settings.webcam_device.clone();
         match WebcamPreviewHandle::start(
@@ -923,7 +991,7 @@ impl CaptureApp {
                 self.webcam_preview = Some(h);
                 self.set_status("Đang xem trước Webcam trực tiếp");
             }
-            Err(e) => self.set_error(format!("{e:#}")),
+            Err(e) => self.set_error(format!("Không mở được Webcam: {e:#}")),
         }
     }
 
@@ -965,7 +1033,7 @@ impl CaptureApp {
             use_hw_encoder: self.settings.use_hw_encoder,
             output: self
                 .settings
-                .output_path("record", self.settings.video_format.extension()),
+                .video_output_path("record", self.settings.video_format.extension()),
             ffmpeg_path: self.settings.ffmpeg_path.clone(),
             audio_device: if self.settings.audio_enabled
                 && !self.settings.audio_device.trim().is_empty()
@@ -1010,6 +1078,18 @@ impl CaptureApp {
         }
     }
 
+    fn start_recording_async(&mut self, ctx: &egui::Context, cfg: RecordConfig) {
+        self.starting_record = true;
+        self.set_status("Đang khởi động bộ quay video…");
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = recorder::start_recording(cfg).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AppEvent::RecordStarted(res));
+            ctx2.request_repaint();
+        });
+    }
+
     fn queue_record(&mut self, ctx: &egui::Context, region: Option<CaptureRect>) {
         if self.starting_record || self.stopping_record {
             return;
@@ -1018,21 +1098,55 @@ impl CaptureApp {
             self.stop_recording(ctx);
             return;
         }
+        self.last_recorded_video = None;
+
+        // Auto-select webcam / audio device if empty before building RecordConfig.
+        let need_webcam =
+            self.settings.webcam_enabled || self.record_source == RecordSource::WebcamOnly;
+        let mut settings_dirty = false;
+        if need_webcam && self.settings.webcam_device.trim().is_empty() {
+            if let Some(first) = self.video_devices.first().cloned() {
+                self.settings.webcam_device = first;
+                settings_dirty = true;
+            } else {
+                self.refresh_dshow_devices(ctx);
+                if self.record_source == RecordSource::WebcamOnly {
+                    self.set_error(
+                        "Chưa tìm thấy Webcam để quay. Đang quét thiết bị… Vui lòng bấm lại sau vài giây.",
+                    );
+                    return;
+                }
+            }
+        }
+        if self.settings.audio_enabled
+            && self.settings.audio_device.trim().is_empty()
+            && let Some(first) = self.audio_devices.first().cloned()
+        {
+            self.settings.audio_device = first;
+            settings_dirty = true;
+        }
+        if settings_dirty {
+            let _ = self.settings.save();
+        }
+
         // Release DirectShow webcam (or idle preview) before FFmpeg recording opens it.
-        if self.settings.webcam_enabled
-            || self.record_source == RecordSource::WebcamOnly
-            || !self.webcam_bubble_float
+        if self.webcam_preview.is_some()
+            && (need_webcam || !self.webcam_bubble_float)
         {
             self.stop_webcam_preview();
         }
         let cfg = self.record_config(region);
-        let wait = Duration::from_secs(self.settings.countdown_seconds as u64);
-        self.pending_record = Some((Instant::now() + wait, cfg));
         self.page = Page::Record;
-        self.set_status(format!(
-            "Bắt đầu quay sau {} giây…",
-            self.settings.countdown_seconds
-        ));
+        if self.settings.countdown_seconds == 0 {
+            self.start_recording_async(ctx, cfg);
+        } else {
+            let wait = Duration::from_secs(self.settings.countdown_seconds as u64);
+            self.pending_record = Some((Instant::now() + wait, cfg));
+            self.set_status(format!(
+                "Bắt đầu quay sau {} giây…",
+                self.settings.countdown_seconds
+            ));
+        }
     }
 
     fn start_record_source(&mut self, ctx: &egui::Context) {
@@ -1141,6 +1255,7 @@ impl CaptureApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
             AppCommand::Quit => {
+                self.stop_webcam_preview();
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
@@ -1224,15 +1339,21 @@ impl CaptureApp {
                 }
                 AppEvent::Status(msg) => self.set_status(msg),
                 AppEvent::Devices(video, audio) => {
+                    let mut changed = false;
                     if let Some(first) = audio.first()
-                        && self.settings.audio_device.is_empty()
+                        && self.settings.audio_device.trim().is_empty()
                     {
                         self.settings.audio_device = first.clone();
+                        changed = true;
                     }
                     if let Some(first) = video.first()
-                        && self.settings.webcam_device.is_empty()
+                        && self.settings.webcam_device.trim().is_empty()
                     {
                         self.settings.webcam_device = first.clone();
+                        changed = true;
+                    }
+                    if changed {
+                        let _ = self.settings.save();
                     }
                     self.set_status(format!(
                         "Tìm thấy {} webcam, {} thiết bị âm thanh",
@@ -1261,10 +1382,20 @@ impl CaptureApp {
                     match res {
                         Ok(handle) => {
                             self.last_record_stats = recorder::RecordStats::default();
-                            self.set_status(format!("Đang quay: {}", handle.output.display()));
+                            self.last_recorded_video = None;
+                            let out_display = handle.output.display().to_string();
                             self.recorder = Some(handle);
+                            if self.auto_collapse_on_record && !self.compact_bar {
+                                self.enter_compact_bar(ctx);
+                            }
+                            self.set_status(format!("Đang quay: {out_display}"));
                         }
-                        Err(e) => self.set_error(format!("Không quay được: {e}")),
+                        Err(e) => {
+                            if self.compact_bar {
+                                self.exit_compact_bar(ctx);
+                            }
+                            self.set_error(format!("Không quay được: {e}"));
+                        }
                     }
                 }
                 AppEvent::RecordStopped(res) => {
@@ -1273,9 +1404,15 @@ impl CaptureApp {
                     match res {
                         Ok(path) => {
                             self.history_loaded = false;
-                            self.set_status(format!("Đã quay xong: {}", path.display()));
+                            self.last_recorded_video = Some(path.clone());
+                            self.set_status(format!("Đã lưu video: {}", path.display()));
                         }
-                        Err(e) => self.set_error(format!("Quay video lỗi: {e}")),
+                        Err(e) => {
+                            if self.compact_bar {
+                                self.exit_compact_bar(ctx);
+                            }
+                            self.set_error(format!("Quay video lỗi: {e}"));
+                        }
                     }
                 }
                 AppEvent::ThumbnailReady(path, img) => {
@@ -1322,15 +1459,7 @@ impl CaptureApp {
             && Instant::now() >= *deadline
         {
             let (_, cfg) = self.pending_record.take().unwrap();
-            self.starting_record = true;
-            self.set_status("Đang khởi động bộ quay video…");
-            let tx = self.tx.clone();
-            let ctx2 = ctx.clone();
-            std::thread::spawn(move || {
-                let res = recorder::start_recording(cfg).map_err(|e| format!("{e:#}"));
-                let _ = tx.send(AppEvent::RecordStarted(res));
-                ctx2.request_repaint();
-            });
+            self.start_recording_async(ctx, cfg);
         }
     }
 
@@ -1552,6 +1681,36 @@ impl CaptureApp {
         });
 
         ui.add_space(12.0);
+        if let Some(saved_path) = self.last_recorded_video.clone() {
+            ant_card(ui, &tokens, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ant_tag(ui, "Đã lưu video", tokens.success, tokens.success_bg);
+                    ui.label(
+                        RichText::new(saved_path.display().to_string())
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    if ui.button("Mở video").clicked() {
+                        let _ = open::that(&saved_path);
+                    }
+                    if ui.button("Mở thư mục").clicked()
+                        && let Some(parent) = saved_path.parent()
+                    {
+                        let _ = open::that(parent);
+                    }
+                    if ui.button("Đóng").clicked() {
+                        self.last_recorded_video = None;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        ant_card(ui, &tokens, |ui| {
+            self.video_output_dir_row(ui);
+        });
+        ui.add_space(10.0);
+
         ui.columns(2, |cols| {
             ant_card(&mut cols[0], &tokens, |ui| {
                 ui.horizontal(|ui| {
@@ -1640,6 +1799,48 @@ impl CaptureApp {
                     self.capture_selected_window(&ctx);
                 }
             });
+        });
+    }
+
+    fn video_output_dir_row(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Thư mục lưu video:");
+            let mut path = self
+                .settings
+                .video_output_dir
+                .to_string_lossy()
+                .to_string();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut path)
+                    .desired_width((ui.available_width() - 220.0).max(180.0)),
+            );
+            if resp.changed() {
+                self.settings.video_output_dir = PathBuf::from(&path);
+                self.history_loaded = false;
+            }
+            if resp.lost_focus() {
+                let _ = self.settings.save();
+            }
+            if ui.button("Chọn thư mục…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                self.settings.video_output_dir = dir;
+                let _ = self.settings.save();
+                self.history_loaded = false;
+                self.set_status(format!(
+                    "Đã đổi thư mục lưu video: {}",
+                    self.settings.video_output_dir.display()
+                ));
+            }
+            if ui.button("Mở thư mục").clicked() {
+                let target = if self.settings.video_output_dir.as_os_str().is_empty() {
+                    self.settings.output_dir.clone()
+                } else {
+                    self.settings.video_output_dir.clone()
+                };
+                let _ = std::fs::create_dir_all(&target);
+                let _ = open::that(&target);
+            }
         });
     }
 
@@ -1740,10 +1941,7 @@ impl CaptureApp {
                         self.stop_recording(&ctx);
                     }
                     if ui.button("Chụp ảnh khi đang quay").clicked() {
-                        let idx = self.selected_monitor;
-                        self.spawn_capture(&ctx, 0, "Ảnh khi đang quay", move || {
-                            capture::capture_monitor(idx)
-                        });
+                        self.capture_snapshot_while_recording(&ctx);
                     }
                 });
             });
@@ -1767,6 +1965,36 @@ impl CaptureApp {
             });
             return;
         }
+
+        if let Some(saved_path) = self.last_recorded_video.clone() {
+            ant_card(ui, &tokens, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ant_tag(ui, "Đã lưu video", tokens.success, tokens.success_bg);
+                    ui.label(
+                        RichText::new(saved_path.display().to_string())
+                            .small()
+                            .color(tokens.text_secondary),
+                    );
+                    if ui.button("Mở video").clicked() {
+                        let _ = open::that(&saved_path);
+                    }
+                    if ui.button("Mở thư mục").clicked()
+                        && let Some(parent) = saved_path.parent()
+                    {
+                        let _ = open::that(parent);
+                    }
+                    if ui.button("Đóng").clicked() {
+                        self.last_recorded_video = None;
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        ant_card(ui, &tokens, |ui| {
+            self.video_output_dir_row(ui);
+        });
+        ui.add_space(10.0);
 
         ui.columns(2, |cols| {
             ant_card(&mut cols[0], &tokens, |ui| {
@@ -1941,6 +2169,10 @@ impl CaptureApp {
                         "Khung màu Studio cho video",
                     );
                 });
+                ui.checkbox(
+                    &mut self.auto_collapse_on_record,
+                    "Tự thu gọn thanh nổi khi quay",
+                );
                 if self.settings.video_format == VideoFormat::Mp4 {
                     ui.checkbox(
                         &mut self.settings.use_hw_encoder,
@@ -1952,7 +2184,15 @@ impl CaptureApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.settings.audio_enabled, "Thu âm thanh");
-                        ui.checkbox(&mut self.settings.webcam_enabled, "Webcam góc màn hình");
+                        if ui
+                            .checkbox(&mut self.settings.webcam_enabled, "Webcam góc màn hình")
+                            .changed()
+                            && !self.settings.webcam_enabled
+                            && self.record_source != RecordSource::WebcamOnly
+                            && self.webcam_preview.is_some()
+                        {
+                            self.stop_webcam_preview();
+                        }
                         if ui.button("Quét thiết bị").clicked() {
                             let tx = self.tx.clone();
                             let path = self.settings.ffmpeg_path.clone();
@@ -2020,6 +2260,7 @@ impl CaptureApp {
                     {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Webcam:");
+                            let prev_webcam = self.settings.webcam_device.clone();
                             egui::ComboBox::from_id_salt("webcam-device")
                                 .selected_text(if self.settings.webcam_device.is_empty() {
                                     "Chưa chọn".into()
@@ -2035,6 +2276,12 @@ impl CaptureApp {
                                         );
                                     }
                                 });
+                            if self.settings.webcam_device != prev_webcam {
+                                let _ = self.settings.save();
+                                if self.webcam_preview.is_some() {
+                                    self.stop_webcam_preview();
+                                }
+                            }
                             for (label, px) in [("S", 200u32), ("M", 280), ("L", 380)] {
                                 if ant_segmented_tab(
                                     ui,
@@ -2078,7 +2325,7 @@ impl CaptureApp {
                                 "Bật xem trước Webcam"
                             };
                             if ui.button(preview_label).clicked() {
-                                self.toggle_webcam_preview();
+                                self.toggle_webcam_preview(&ctx);
                             }
                             if self.webcam_preview.is_some() {
                                 ui.checkbox(
@@ -2110,10 +2357,17 @@ impl CaptureApp {
         let ctx = ui.ctx().clone();
         let tokens = self.tokens();
 
+        let has_separate_video_dir = !self.settings.video_output_dir.as_os_str().is_empty()
+            && self.settings.video_output_dir != self.settings.output_dir;
+
         ui.horizontal(|ui| {
             ui.heading("Thư viện lưu trữ");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Mở thư mục lưu").clicked() {
+                if has_separate_video_dir && ui.button("Mở thư mục video").clicked() {
+                    let _ = std::fs::create_dir_all(&self.settings.video_output_dir);
+                    let _ = open::that(&self.settings.video_output_dir);
+                }
+                if ui.button("Mở thư mục ảnh").clicked() {
                     let _ = std::fs::create_dir_all(&self.settings.output_dir);
                     let _ = open::that(&self.settings.output_dir);
                 }
@@ -2122,11 +2376,16 @@ impl CaptureApp {
                 }
             });
         });
-        ui.label(
-            RichText::new(self.settings.output_dir.display().to_string())
-                .small()
-                .color(tokens.text_tertiary),
-        );
+        let dirs_label = if has_separate_video_dir {
+            format!(
+                "Ảnh: {}   |   Video: {}",
+                self.settings.output_dir.display(),
+                self.settings.video_output_dir.display()
+            )
+        } else {
+            self.settings.output_dir.display().to_string()
+        };
+        ui.label(RichText::new(dirs_label).small().color(tokens.text_tertiary));
         ui.add_space(8.0);
 
         ui.horizontal(|ui| {
@@ -2199,7 +2458,7 @@ impl CaptureApp {
                             .extension()
                             .and_then(|e| e.to_str())
                             .unwrap_or("mp4");
-                        let out = self.settings.output_path("trim", ext);
+                        let out = self.settings.video_output_path("trim", ext);
                         let ffmpeg = self.settings.ffmpeg_path.clone();
                         let s = self.trim_start;
                         let e = self.trim_end;
@@ -2222,7 +2481,7 @@ impl CaptureApp {
                         )
                         .clicked()
                     {
-                        let out = self.settings.output_path("clip", "gif");
+                        let out = self.settings.video_output_path("clip", "gif");
                         let ffmpeg = self.settings.ffmpeg_path.clone();
                         let s = Some(self.trim_start);
                         let e = if self.trim_end > self.trim_start {
@@ -2249,7 +2508,23 @@ impl CaptureApp {
         }
 
         if !self.history_loaded {
-            self.history = tools::scan_history(&self.settings.output_dir, 120);
+            let mut combined = tools::scan_history(&self.settings.output_dir, 120);
+            if !self.settings.video_output_dir.as_os_str().is_empty()
+                && self.settings.video_output_dir != self.settings.output_dir
+            {
+                combined.extend(tools::scan_history(&self.settings.video_output_dir, 120));
+            }
+            let mut seen = HashSet::new();
+            combined.retain(|item| {
+                let key = item
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| item.path.clone());
+                seen.insert(key)
+            });
+            combined.sort_by_key(|i| std::cmp::Reverse(i.modified));
+            combined.truncate(120);
+            self.history = combined;
             self.history_loaded = true;
         }
         let filtered: Vec<_> = self
@@ -2393,17 +2668,32 @@ impl CaptureApp {
                 ui.label(RichText::new("Lưu trữ & Xuất file").size(15.0).strong());
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label("Thư mục lưu:");
+                    ui.label("Thư mục lưu ảnh:");
                     let mut path = self.settings.output_dir.to_string_lossy().to_string();
-                    if ui.text_edit_singleline(&mut path).changed() {
-                        self.settings.output_dir = PathBuf::from(path);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut path)
+                            .desired_width((ui.available_width() - 220.0).max(180.0)),
+                    );
+                    if resp.changed() {
+                        self.settings.output_dir = PathBuf::from(&path);
+                        self.history_loaded = false;
                     }
-                    if ui.button("Chọn…").clicked()
+                    if resp.lost_focus() {
+                        let _ = self.settings.save();
+                    }
+                    if ui.button("Chọn thư mục…").clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
                         self.settings.output_dir = dir;
+                        let _ = self.settings.save();
+                        self.history_loaded = false;
+                    }
+                    if ui.button("Mở thư mục").clicked() {
+                        let _ = std::fs::create_dir_all(&self.settings.output_dir);
+                        let _ = open::that(&self.settings.output_dir);
                     }
                 });
+                self.video_output_dir_row(ui);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Định dạng ảnh:");
                     egui::ComboBox::from_id_salt("image-format")
@@ -3665,6 +3955,7 @@ impl eframe::App for CaptureApp {
                 )
             };
             if let Some(err) = err {
+                self.stop_webcam_preview();
                 self.set_error(err);
             }
             if let Some(img) = img {
@@ -3698,6 +3989,9 @@ impl eframe::App for CaptureApp {
             && !self.quitting
             && self.overlay.is_none()
         {
+            if !self.webcam_bubble_float && self.webcam_preview.is_some() {
+                self.stop_webcam_preview();
+            }
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.set_status("Ứng dụng vẫn chạy trong khay hệ thống. Nhấn PrintScreen để chụp.");
@@ -3976,6 +4270,12 @@ impl eframe::App for CaptureApp {
                             .fill(fill)
                             .stroke(stroke);
                         if ui.add(btn).clicked() {
+                            if page != Page::Record
+                                && !self.webcam_bubble_float
+                                && self.webcam_preview.is_some()
+                            {
+                                self.stop_webcam_preview();
+                            }
                             self.page = page;
                             if page == Page::History {
                                 self.history_loaded = false;
@@ -4073,5 +4373,18 @@ impl eframe::App for CaptureApp {
                 Err(e) => self.set_error(format!("Lưu lỗi: {e:#}")),
             }
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_webcam_preview();
+        if let Some(rec) = self.recorder.take() {
+            let _ = rec.stop();
+        }
+    }
+}
+
+impl Drop for CaptureApp {
+    fn drop(&mut self) {
+        self.stop_webcam_preview();
     }
 }
