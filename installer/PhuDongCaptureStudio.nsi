@@ -46,9 +46,13 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}
 
 !insertmacro MUI_LANGUAGE "Vietnamese"
 
+!ifndef APP_EXE_PATH
+  !define APP_EXE_PATH "..\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
+!endif
+
 Section "Cài đặt ${APP_NAME}" SecInstall
     SetOutPath "$INSTDIR"
-    File "..\target\x86_64-pc-windows-gnu\release\${APP_EXE}"
+    File "${APP_EXE_PATH}"
     File "..\README.md"
     File "..\THIRD_PARTY_NOTICES.md"
 
