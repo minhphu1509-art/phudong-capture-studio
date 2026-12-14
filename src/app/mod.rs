@@ -1,6 +1,6 @@
 mod theme;
 
-use crate::annotation::{Annotation, Tool, render_annotations};
+use crate::annotation::{Annotation, ResizeCorner, Tool, render_annotations};
 use crate::capture::{self, MonitorInfo, WindowInfo};
 use crate::effects::{self, Adjustments};
 use crate::geometry::Rect as CaptureRect;
@@ -134,6 +134,7 @@ pub struct CaptureApp {
     cached_annotated: Option<RgbaImage>,
     cached_adjusted: Option<RgbaImage>,
     preview_zoom: Option<f32>,
+    last_fit_scale: f32,
     annotations: Vec<Annotation>,
     redo_annotations: Vec<Annotation>,
     image_undo: Vec<(RgbaImage, Vec<Annotation>)>,
@@ -145,6 +146,7 @@ pub struct CaptureApp {
     drawing: Option<Annotation>,
     selected_ann: Option<usize>,
     drag_ann_last: Option<(f32, f32)>,
+    resize_ann_corner: Option<ResizeCorner>,
     adjustments: Adjustments,
     frame_on_export: bool,
     watermark_on: bool,
@@ -221,6 +223,7 @@ impl CaptureApp {
             cached_annotated: None,
             cached_adjusted: None,
             preview_zoom: None,
+            last_fit_scale: 1.0,
             annotations: Vec::new(),
             redo_annotations: Vec::new(),
             image_undo: Vec::new(),
@@ -232,6 +235,7 @@ impl CaptureApp {
             drawing: None,
             selected_ann: None,
             drag_ann_last: None,
+            resize_ann_corner: None,
             adjustments: Adjustments::default(),
             frame_on_export,
             watermark_on: false,
@@ -569,7 +573,7 @@ impl CaptureApp {
         let rec_info = self
             .recorder
             .as_ref()
-            .map(|rec| (rec.is_paused(), rec.elapsed()));
+            .map(|rec| (rec.is_paused(), rec.elapsed(), rec.supports_pause()));
 
         egui::Frame::default()
             .fill(tokens.bg_container)
@@ -598,7 +602,7 @@ impl CaptureApp {
                     ui.separator();
 
                     // When actively recording, show focused recording controls
-                    if let Some((is_paused, elapsed)) = rec_info {
+                    if let Some((is_paused, elapsed, can_pause)) = rec_info {
                         ant_tag(
                             ui,
                             &format!(
@@ -610,9 +614,15 @@ impl CaptureApp {
                             tokens.error,
                             tokens.error_bg,
                         );
-                        if ui
-                            .button(if is_paused { "Tiếp" } else { "Tạm dừng" })
-                            .clicked()
+                        let pause_resp = ui
+                            .add_enabled(
+                                can_pause,
+                                egui::Button::new(if is_paused { "Tiếp" } else { "Tạm dừng" }),
+                            )
+                            .on_disabled_hover_text(
+                                "Không hỗ trợ tạm dừng khi đang quay kèm âm thanh hoặc webcam (tránh lệch tiếng/hình)",
+                            );
+                        if pause_resp.clicked()
                             && let Some(r) = &mut self.recorder
                         {
                             r.toggle_pause();
@@ -761,6 +771,7 @@ impl CaptureApp {
         self.step_counter = 1;
         self.selected_ann = None;
         self.drag_ann_last = None;
+        self.resize_ann_corner = None;
         self.annotations_dirty = true;
         self.adjustments_dirty = true;
         self.cached_annotated = None;
@@ -1888,9 +1899,10 @@ impl CaptureApp {
                 rec.elapsed(),
                 rec.output.clone(),
                 self.last_record_stats.clone(),
+                rec.supports_pause(),
             )
         });
-        if let Some((is_paused, elapsed, output, stats)) = rec_info {
+        if let Some((is_paused, elapsed, output, stats, can_pause)) = rec_info {
             ant_card(ui, &tokens, |ui| {
                 ui.horizontal(|ui| {
                     ant_tag(
@@ -1930,7 +1942,12 @@ impl CaptureApp {
                     } else {
                         "Tạm dừng"
                     };
-                    if ui.button(pause_label).clicked()
+                    let pause_resp = ui
+                        .add_enabled(can_pause, egui::Button::new(pause_label))
+                        .on_disabled_hover_text(
+                            "Không hỗ trợ tạm dừng khi đang quay kèm âm thanh hoặc webcam (tránh lệch tiếng/hình)",
+                        );
+                    if pause_resp.clicked()
                         && let Some(r) = &mut self.recorder
                     {
                         r.toggle_pause();
@@ -2928,8 +2945,15 @@ impl CaptureApp {
                                 && matches!(ann.tool, Tool::Text | Tool::Callout)
                             {
                                 ui.add_space(4.0);
-                                ui.label("Sửa nội dung chữ:");
-                                if ui.text_edit_singleline(&mut ann.text).changed() {
+                                ui.label("Sửa nội dung chữ (Enter để xuống dòng):");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::multiline(&mut ann.text)
+                                            .desired_rows(2)
+                                            .desired_width(ui.available_width()),
+                                    )
+                                    .changed()
+                                {
                                     self.annotations_dirty = true;
                                     self.preview_dirty = true;
                                 }
@@ -3004,11 +3028,15 @@ impl CaptureApp {
                     if matches!(self.tool, Tool::Text | Tool::Callout) {
                         ui.add_space(4.0);
                         ui.label(if self.tool == Tool::Callout {
-                            "Nội dung ghi chú (Callout):"
+                            "Nội dung ghi chú (Callout, Enter xuống dòng):"
                         } else {
-                            "Nội dung chữ:"
+                            "Nội dung chữ (Enter xuống dòng):"
                         });
-                        ui.text_edit_singleline(&mut self.ann_text);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.ann_text)
+                                .desired_rows(2)
+                                .desired_width(ui.available_width()),
+                        );
                     }
                     if self.tool == Tool::Step {
                         ui.add_space(4.0);
@@ -3185,6 +3213,9 @@ impl CaptureApp {
                     {
                         self.start_region(&ctx, OverlayPurpose::Screenshot);
                     }
+                    if ui.button("Dán từ clipboard (Ctrl+V)").clicked() {
+                        self.paste_image_from_clipboard();
+                    }
                     if ui.button("Mở ảnh từ máy…").clicked()
                         && let Some(file) = rfd::FileDialog::new()
                             .add_filter("Ảnh", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
@@ -3229,12 +3260,8 @@ impl CaptureApp {
                     if ui.button("Hoàn tác (Ctrl+Z)").clicked() {
                         self.undo();
                     }
-                    if ui.button("Làm lại").clicked()
-                        && let Some(a) = self.redo_annotations.pop()
-                    {
-                        self.annotations.push(a);
-                        self.annotations_dirty = true;
-                        self.preview_dirty = true;
+                    if ui.button("Làm lại (Ctrl+Y)").clicked() {
+                        self.redo();
                     }
                     if ui.button("Xóa chú thích").clicked() && !self.annotations.is_empty() {
                         if let Some(img) = self.current_image.clone() {
@@ -3352,6 +3379,7 @@ impl CaptureApp {
         let fit_scale = (avail.x / export_size.x)
             .min((avail.y - 28.0).max(160.0) / export_size.y)
             .min(1.0);
+        self.last_fit_scale = fit_scale;
         let scale = self.preview_zoom.unwrap_or(fit_scale);
         let display_size = export_size * scale;
 
@@ -3414,12 +3442,13 @@ impl CaptureApp {
         if let Some(ann) = &self.drawing {
             draw_annotation_preview(&painter, ann, &to_display, scale);
         }
-        if self.tool == Tool::Select
+        let selected_corners: Option<[(ResizeCorner, Pos2); 4]> = if self.tool == Tool::Select
             && let Some(sel_idx) = self.selected_ann
             && let Some(ann) = self.annotations.get(sel_idx)
             && let Some((x0, y0, x1, y1)) = ann.bounding_box()
         {
-            let sel_rect = Rect::from_two_pos(to_display((x0, y0)), to_display((x1, y1))).expand(4.0);
+            let sel_rect =
+                Rect::from_two_pos(to_display((x0, y0)), to_display((x1, y1))).expand(4.0);
             let sel_color = Color32::from_rgb(22, 119, 255);
             painter.rect_stroke(
                 sel_rect,
@@ -3427,17 +3456,38 @@ impl CaptureApp {
                 Stroke::new(1.5, sel_color),
                 StrokeKind::Outside,
             );
-            for corner in [
-                sel_rect.left_top(),
-                sel_rect.right_top(),
-                sel_rect.left_bottom(),
-                sel_rect.right_bottom(),
-            ] {
+            let corners = [
+                (ResizeCorner::TopLeft, sel_rect.left_top()),
+                (ResizeCorner::TopRight, sel_rect.right_top()),
+                (ResizeCorner::BottomLeft, sel_rect.left_bottom()),
+                (ResizeCorner::BottomRight, sel_rect.right_bottom()),
+            ];
+            for (_, corner) in corners {
                 painter.rect_filled(
-                    Rect::from_center_size(corner, Vec2::splat(7.0)),
+                    Rect::from_center_size(corner, Vec2::splat(8.0)),
                     CornerRadius::same(1),
                     sel_color,
                 );
+            }
+            Some(corners)
+        } else {
+            None
+        };
+
+        if let (Some(corners), Some(hover_pos)) = (selected_corners, response.hover_pos()) {
+            for (corner_kind, corner_pos) in corners {
+                if hover_pos.distance(corner_pos) <= 10.0 {
+                    let icon = match corner_kind {
+                        ResizeCorner::TopLeft | ResizeCorner::BottomRight => {
+                            egui::CursorIcon::ResizeNwSe
+                        }
+                        ResizeCorner::TopRight | ResizeCorner::BottomLeft => {
+                            egui::CursorIcon::ResizeNeSw
+                        }
+                    };
+                    ui.ctx().set_cursor_icon(icon);
+                    break;
+                }
             }
         }
 
@@ -3446,37 +3496,49 @@ impl CaptureApp {
             let p = to_image(pos);
             match self.tool {
                 Tool::Select => {
-                    let hit = self
-                        .annotations
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(_, a)| a.hit_test(p.0, p.1, 8.0 / scale.max(0.25)))
-                        .map(|(i, _)| i);
-                    if let Some(idx) = hit {
-                        self.selected_ann = Some(idx);
-                        self.drag_ann_last = Some(p);
-                        self.ann_color = self.annotations[idx].color;
-                        self.ann_width = self.annotations[idx].width;
-                        self.set_status(format!(
-                            "Đã chọn chú thích #{} — kéo để di chuyển, nhấn Delete để xóa",
-                            idx + 1
-                        ));
-                    } else {
-                        self.selected_ann = None;
+                    let hit_corner = selected_corners.and_then(|corners| {
+                        corners
+                            .into_iter()
+                            .find(|(_, cpos)| pos.distance(*cpos) <= 10.0)
+                            .map(|(kind, _)| kind)
+                    });
+                    if let Some(corner) = hit_corner {
+                        self.resize_ann_corner = Some(corner);
                         self.drag_ann_last = None;
-                        if let Some(img) = &self.current_image {
-                            let (x, y) = (p.0 as i32, p.1 as i32);
-                            if x >= 0
-                                && y >= 0
-                                && (x as u32) < img.width()
-                                && (y as u32) < img.height()
-                            {
-                                let px = img.get_pixel(x as u32, y as u32);
-                                self.ann_color = [px[0], px[1], px[2]];
-                                let hex = tools::color_hex(self.ann_color);
-                                let _ = tools::copy_text_to_clipboard(&hex);
-                                self.set_status(format!("Mã màu tại điểm: {hex} (đã sao chép)"));
+                    } else {
+                        self.resize_ann_corner = None;
+                        let hit = self
+                            .annotations
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, a)| a.hit_test(p.0, p.1, 8.0 / scale.max(0.25)))
+                            .map(|(i, _)| i);
+                        if let Some(idx) = hit {
+                            self.selected_ann = Some(idx);
+                            self.drag_ann_last = Some(p);
+                            self.ann_color = self.annotations[idx].color;
+                            self.ann_width = self.annotations[idx].width;
+                            self.set_status(format!(
+                                "Đã chọn chú thích #{} — kéo góc để đổi cỡ, kéo thân để di chuyển, Delete để xóa",
+                                idx + 1
+                            ));
+                        } else {
+                            self.selected_ann = None;
+                            self.drag_ann_last = None;
+                            if let Some(img) = &self.current_image {
+                                let (x, y) = (p.0 as i32, p.1 as i32);
+                                if x >= 0
+                                    && y >= 0
+                                    && (x as u32) < img.width()
+                                    && (y as u32) < img.height()
+                                {
+                                    let px = img.get_pixel(x as u32, y as u32);
+                                    self.ann_color = [px[0], px[1], px[2]];
+                                    let hex = tools::color_hex(self.ann_color);
+                                    let _ = tools::copy_text_to_clipboard(&hex);
+                                    self.set_status(format!("Mã màu tại điểm: {hex} (đã sao chép)"));
+                                }
                             }
                         }
                     }
@@ -3537,6 +3599,13 @@ impl CaptureApp {
         if response.dragged() && let Some(pos) = response.interact_pointer_pos() {
             let p = to_image(pos);
             if self.tool == Tool::Select
+                && let (Some(idx), Some(corner)) = (self.selected_ann, self.resize_ann_corner)
+                && let Some(ann) = self.annotations.get_mut(idx)
+            {
+                ann.resize_from_corner(corner, p);
+                self.annotations_dirty = true;
+                self.preview_dirty = true;
+            } else if self.tool == Tool::Select
                 && let (Some(idx), Some(last)) = (self.selected_ann, self.drag_ann_last)
                 && let Some(ann) = self.annotations.get_mut(idx)
             {
@@ -3558,6 +3627,7 @@ impl CaptureApp {
         }
         if response.drag_stopped() {
             self.drag_ann_last = None;
+            self.resize_ann_corner = None;
         }
         if response.drag_stopped()
             && let Some(ann) = self.drawing.take()
@@ -3592,6 +3662,8 @@ impl CaptureApp {
 
     fn undo(&mut self) {
         self.selected_ann = None;
+        self.drag_ann_last = None;
+        self.resize_ann_corner = None;
         if let Some(a) = self.annotations.pop() {
             self.redo_annotations.push(a);
             self.annotations_dirty = true;
@@ -3604,12 +3676,64 @@ impl CaptureApp {
         }
     }
 
+    fn redo(&mut self) {
+        if let Some(a) = self.redo_annotations.pop() {
+            self.annotations.push(a);
+            self.annotations_dirty = true;
+            self.preview_dirty = true;
+        }
+    }
+
+    fn paste_image_from_clipboard(&mut self) {
+        let result: anyhow::Result<RgbaImage> = (|| {
+            let mut clipboard = arboard::Clipboard::new()
+                .map_err(|e| anyhow::anyhow!("Không mở được clipboard: {e}"))?;
+            let img_data = clipboard
+                .get_image()
+                .map_err(|e| anyhow::anyhow!("Clipboard không chứa ảnh: {e}"))?;
+            RgbaImage::from_raw(
+                img_data.width as u32,
+                img_data.height as u32,
+                img_data.bytes.into_owned(),
+            )
+            .ok_or_else(|| anyhow::anyhow!("Dữ liệu ảnh clipboard không hợp lệ"))
+        })();
+        match result {
+            Ok(img) => {
+                let (w, h) = (img.width(), img.height());
+                if let Some(prev) = self.current_image.clone() {
+                    let prev_anns = std::mem::take(&mut self.annotations);
+                    self.image_undo.push((prev, prev_anns));
+                }
+                self.current_image = Some(img);
+                self.current_source = "Clipboard".into();
+                self.annotations.clear();
+                self.redo_annotations.clear();
+                self.selected_ann = None;
+                self.drag_ann_last = None;
+                self.resize_ann_corner = None;
+                self.adjustments = Adjustments::default();
+                self.step_counter = 1;
+                self.annotations_dirty = true;
+                self.adjustments_dirty = true;
+                self.cached_annotated = None;
+                self.cached_adjusted = None;
+                self.preview_dirty = true;
+                self.preview_zoom = None;
+                self.set_status(format!("Đã dán ảnh từ clipboard ({w}×{h} px)"));
+            }
+            Err(e) => self.set_error(format!("{e:#}")),
+        }
+    }
+
     fn transform_image(&mut self, f: impl FnOnce(&RgbaImage) -> RgbaImage) {
         if let Some(img) = self.current_image.clone() {
             let prev_anns = std::mem::take(&mut self.annotations);
             self.image_undo.push((img.clone(), prev_anns));
             self.current_image = Some(f(&img));
             self.selected_ann = None;
+            self.drag_ann_last = None;
+            self.resize_ann_corner = None;
             self.annotations_dirty = true;
             self.preview_dirty = true;
         }
@@ -4352,22 +4476,63 @@ impl eframe::App for CaptureApp {
                 }
             });
 
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
-            self.undo();
+        if self.page == Page::Editor && !ctx.egui_wants_keyboard_input() {
+            let (undo_pressed, redo_pressed, copy_pressed, paste_pressed, delete_pressed, zoom_delta, ctrl_scroll_y) =
+                ui.input(|i| {
+                    let ctrl = i.modifiers.ctrl;
+                    let shift = i.modifiers.shift;
+                    let redo = ctrl && ((shift && i.key_pressed(Key::Z)) || i.key_pressed(Key::Y));
+                    let undo = ctrl && !shift && i.key_pressed(Key::Z);
+                    let copy = ctrl && i.key_pressed(Key::C);
+                    let paste = ctrl && i.key_pressed(Key::V);
+                    let del = i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace);
+                    let zd = i.zoom_delta();
+                    let sy = if ctrl { i.smooth_scroll_delta.y } else { 0.0 };
+                    (undo, redo, copy, paste, del, zd, sy)
+                });
+            if redo_pressed {
+                self.redo();
+            } else if undo_pressed {
+                self.undo();
+            }
+            if copy_pressed
+                && let Some(img) = self.export_image()
+            {
+                match tools::copy_image_to_clipboard(&img) {
+                    Ok(()) => self.set_status("Đã sao chép ảnh vào clipboard (Ctrl+C)"),
+                    Err(e) => self.set_error(format!("Clipboard lỗi: {e:#}")),
+                }
+            }
+            if paste_pressed {
+                self.paste_image_from_clipboard();
+            }
+            if delete_pressed
+                && let Some(idx) = self.selected_ann.take()
+                && idx < self.annotations.len()
+            {
+                let removed = self.annotations.remove(idx);
+                self.redo_annotations.push(removed);
+                self.drag_ann_last = None;
+                self.resize_ann_corner = None;
+                self.annotations_dirty = true;
+                self.preview_dirty = true;
+                self.set_status("Đã xóa chú thích đang chọn");
+            }
+            if self.current_image.is_some() {
+                if (zoom_delta - 1.0).abs() > 0.001 {
+                    let base = self.preview_zoom.unwrap_or(self.last_fit_scale);
+                    self.preview_zoom = Some((base * zoom_delta).clamp(0.25, 4.0));
+                } else if ctrl_scroll_y.abs() > 0.5 {
+                    let base = self.preview_zoom.unwrap_or(self.last_fit_scale);
+                    let factor = if ctrl_scroll_y > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                    self.preview_zoom = Some((base * factor).clamp(0.25, 4.0));
+                }
+            }
         }
         if self.page == Page::Editor
-            && !ctx.egui_wants_keyboard_input()
-            && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
-            && let Some(idx) = self.selected_ann.take()
-            && idx < self.annotations.len()
+            && self.current_image.is_some()
+            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S))
         {
-            let removed = self.annotations.remove(idx);
-            self.redo_annotations.push(removed);
-            self.annotations_dirty = true;
-            self.preview_dirty = true;
-            self.set_status("Đã xóa chú thích đang chọn");
-        }
-        if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
             match self.export_to_file() {
                 Ok(path) => self.set_status(format!("Đã lưu {}", path.display())),
                 Err(e) => self.set_error(format!("Lưu lỗi: {e:#}")),

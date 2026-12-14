@@ -484,9 +484,14 @@ pub fn text_width(text: &str, size: f32, bold: bool) -> f32 {
     let font = FontRef::try_from_slice(if bold { FONT_BOLD } else { FONT_REGULAR })
         .expect("embedded font");
     let scaled = font.as_scaled(PxScale::from(size));
-    text.chars()
-        .map(|c| scaled.h_advance(font.glyph_id(c)))
-        .sum()
+    text.split('\n')
+        .map(|line| {
+            line.chars()
+                .filter(|&c| c != '\r')
+                .map(|c| scaled.h_advance(font.glyph_id(c)))
+                .sum::<f32>()
+        })
+        .fold(0.0f32, f32::max)
 }
 
 pub fn draw_text(
@@ -502,29 +507,32 @@ pub fn draw_text(
         .expect("embedded font");
     let scale = PxScale::from(size);
     let scaled = font.as_scaled(scale);
-    let mut caret = x;
-    let baseline = y + scaled.ascent();
-    let mut prev = None;
-    for ch in text.chars() {
-        let id = font.glyph_id(ch);
-        if let Some(prev_id) = prev {
-            caret += scaled.kern(prev_id, id);
+    let line_height = size * 1.25;
+    for (line_idx, line) in text.split('\n').enumerate() {
+        let mut caret = x;
+        let baseline = y + scaled.ascent() + line_idx as f32 * line_height;
+        let mut prev = None;
+        for ch in line.chars().filter(|&c| c != '\r') {
+            let id = font.glyph_id(ch);
+            if let Some(prev_id) = prev {
+                caret += scaled.kern(prev_id, id);
+            }
+            let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
+            if let Some(outlined) = font.outline_glyph(glyph) {
+                let bounds = outlined.px_bounds();
+                outlined.draw(|gx, gy, coverage| {
+                    let a = (color[3] as f32 * coverage).round() as u8;
+                    blend_pixel(
+                        img,
+                        bounds.min.x as i32 + gx as i32,
+                        bounds.min.y as i32 + gy as i32,
+                        Rgba([color[0], color[1], color[2], a]),
+                    );
+                });
+            }
+            caret += scaled.h_advance(id);
+            prev = Some(id);
         }
-        let glyph = id.with_scale_and_position(scale, ab_glyph::point(caret, baseline));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, coverage| {
-                let a = (color[3] as f32 * coverage).round() as u8;
-                blend_pixel(
-                    img,
-                    bounds.min.x as i32 + gx as i32,
-                    bounds.min.y as i32 + gy as i32,
-                    Rgba([color[0], color[1], color[2], a]),
-                );
-            });
-        }
-        caret += scaled.h_advance(id);
-        prev = Some(id);
     }
 }
 
@@ -649,5 +657,21 @@ mod tests {
     #[test]
     fn vietnamese_text_has_width() {
         assert!(text_width("Chụp màn hình", 24.0, true) > 80.0);
+    }
+
+    #[test]
+    fn multiline_text_width_and_draw() {
+        let w_multi = text_width("Hi\nHello World", 24.0, true);
+        let w_long = text_width("Hello World", 24.0, true);
+        let w_joined = text_width("HiHello World", 24.0, true);
+        assert!((w_multi - w_long).abs() < 0.01);
+        assert!(w_multi < w_joined);
+
+        let mut img = RgbaImage::from_pixel(140, 120, Rgba([255, 255, 255, 255]));
+        draw_text(&mut img, 10.0, 10.0, "AAA\nBBB", 24.0, Rgba([0, 0, 0, 255]), true);
+        let top_line_has_ink = (10..36).any(|y| (10..120).any(|x| img.get_pixel(x, y)[0] < 128));
+        let second_line_has_ink = (40..72).any(|y| (10..120).any(|x| img.get_pixel(x, y)[0] < 128));
+        assert!(top_line_has_ink, "expected ink on first line");
+        assert!(second_line_has_ink, "expected ink on second line");
     }
 }

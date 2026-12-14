@@ -58,6 +58,14 @@ impl Tool {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 #[derive(Debug, Clone)]
 pub struct Annotation {
     pub tool: Tool,
@@ -74,14 +82,16 @@ impl Annotation {
             Tool::Text => {
                 let p = *self.points.first()?;
                 let size = (self.width * 7.0).clamp(16.0, 96.0);
+                let lines = self.text.split('\n').count().max(1) as f32;
                 let w = text_width(&self.text, size, true).max(24.0);
-                Some((p.0, p.1, p.0 + w, p.1 + size * 1.2))
+                Some((p.0, p.1, p.0 + w, p.1 + size * 1.25 * lines))
             }
             Tool::Callout => {
                 let p = *self.points.first()?;
                 let size = (self.width * 5.0).clamp(15.0, 42.0);
+                let lines = self.text.split('\n').count().max(1) as f32;
                 let w = text_width(&self.text, size, true).max(60.0) + 28.0;
-                let h = size * 1.45 + 18.0;
+                let h = size * 1.25 * lines + 18.0;
                 Some((p.0, p.1, p.0 + w, p.1 + h + 14.0))
             }
             Tool::Step => {
@@ -105,6 +115,51 @@ impl Annotation {
         for p in &mut self.points {
             p.0 += dx;
             p.1 += dy;
+        }
+    }
+
+    pub fn resize_from_corner(&mut self, corner: ResizeCorner, new_pos: (f32, f32)) {
+        let Some((x0, y0, x1, y1)) = bounds(&self.points) else {
+            return;
+        };
+        const MIN_SIZE: f32 = 4.0;
+        let (nx0, ny0, nx1, ny1) = match corner {
+            ResizeCorner::TopLeft => (new_pos.0.min(x1 - MIN_SIZE), new_pos.1.min(y1 - MIN_SIZE), x1, y1),
+            ResizeCorner::TopRight => (x0, new_pos.1.min(y1 - MIN_SIZE), new_pos.0.max(x0 + MIN_SIZE), y1),
+            ResizeCorner::BottomLeft => (new_pos.0.min(x1 - MIN_SIZE), y0, x1, new_pos.1.max(y0 + MIN_SIZE)),
+            ResizeCorner::BottomRight => (x0, y0, new_pos.0.max(x0 + MIN_SIZE), new_pos.1.max(y0 + MIN_SIZE)),
+        };
+
+        match self.tool {
+            Tool::Rectangle
+            | Tool::Ellipse
+            | Tool::Highlight
+            | Tool::Spotlight
+            | Tool::Blur
+            | Tool::Pixelate => {
+                self.points = vec![(nx0, ny0), (nx1, ny1)];
+            }
+            Tool::Line | Tool::Arrow | Tool::Freehand => {
+                let old_w = x1 - x0;
+                let old_h = y1 - y0;
+                let new_w = nx1 - nx0;
+                let new_h = ny1 - ny0;
+                for p in &mut self.points {
+                    let tx = if old_w.abs() > 1e-3 {
+                        (p.0 - x0) / old_w
+                    } else {
+                        0.5
+                    };
+                    let ty = if old_h.abs() > 1e-3 {
+                        (p.1 - y0) / old_h
+                    } else {
+                        0.5
+                    };
+                    p.0 = nx0 + tx * new_w;
+                    p.1 = ny0 + ty * new_h;
+                }
+            }
+            Tool::Text | Tool::Callout | Tool::Step | Tool::Select | Tool::Eyedropper | Tool::Crop => {}
         }
     }
 }
@@ -243,13 +298,14 @@ pub fn render_annotations(src: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
                             // This avoids both a hard rectangular seam and the
                             // bright/dark halo caused by blurring only inside
                             // the selected rectangle.
-                            let pad = 18u32;
+                            let sigma = (ann.width * 2.2).clamp(4.0, 28.0);
+                            let pad = 18u32.max((sigma * 1.5).ceil() as u32);
                             let px = ix.saturating_sub(pad);
                             let py = iy.saturating_sub(pad);
                             let pw = (w + pad * 2).min(img.width() - px);
                             let ph = (h + pad * 2).min(img.height() - py);
                             let crop = imageops::crop_imm(&img, px, py, pw, ph).to_image();
-                            let blurred = imageops::blur(&crop, 12.0);
+                            let blurred = imageops::blur(&crop, sigma);
                             let feather = 7.0f32;
                             for y in iy..iy + h {
                                 for x in ix..ix + w {
@@ -271,11 +327,12 @@ pub fn render_annotations(src: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
                             }
                         }
                         Tool::Pixelate => {
+                            let block = (ann.width * 2.5).round().clamp(6.0, 40.0) as u32;
                             let crop = imageops::crop_imm(&img, ix, iy, w, h).to_image();
                             let small = imageops::resize(
                                 &crop,
-                                (w / 14).max(1),
-                                (h / 14).max(1),
+                                (w / block).max(1),
+                                (h / block).max(1),
                                 imageops::FilterType::Triangle,
                             );
                             let big = imageops::resize(&small, w, h, imageops::FilterType::Nearest);
@@ -308,9 +365,10 @@ pub fn render_annotations(src: &RgbaImage, annotations: &[Annotation]) -> RgbaIm
             Tool::Callout => {
                 if let Some(p) = ann.points.first() {
                     let size = (ann.width * 5.0).clamp(15.0, 42.0);
+                    let lines = ann.text.split('\n').count().max(1) as f32;
                     let tw = text_width(&ann.text, size, true).max(60.0);
                     let bw = tw + 28.0;
-                    let bh = size * 1.45 + 16.0;
+                    let bh = size * 1.25 * lines + 18.0;
                     let radius = 10.0f32.min(bh / 2.0);
                     let x0 = p.0.floor().max(0.0) as u32;
                     let y0 = p.1.floor().max(0.0) as u32;
@@ -412,5 +470,82 @@ mod tests {
         let out = render_annotations(&src, &[ann]);
         assert!(out.pixels().any(|p| p[0] > 0 && p[0] < 255));
         assert!(out.pixels().any(|p| p[0] == 0));
+    }
+
+    #[test]
+    fn resize_from_corner_rectangle_all_corners() {
+        let mut ann = Annotation {
+            tool: Tool::Rectangle,
+            points: vec![(10.0, 20.0), (110.0, 120.0)],
+            color: [255, 0, 0],
+            width: 3.0,
+            text: String::new(),
+            step: 0,
+        };
+        ann.resize_from_corner(ResizeCorner::BottomRight, (160.0, 180.0));
+        assert_eq!(ann.bounding_box(), Some((10.0, 20.0, 160.0, 180.0)));
+
+        ann.resize_from_corner(ResizeCorner::TopLeft, (30.0, 40.0));
+        assert_eq!(ann.bounding_box(), Some((30.0, 40.0, 160.0, 180.0)));
+
+        ann.resize_from_corner(ResizeCorner::TopRight, (200.0, 10.0));
+        assert_eq!(ann.bounding_box(), Some((30.0, 10.0, 200.0, 180.0)));
+
+        ann.resize_from_corner(ResizeCorner::BottomLeft, (0.0, 220.0));
+        assert_eq!(ann.bounding_box(), Some((0.0, 10.0, 200.0, 220.0)));
+
+        // Clamps to minimum 4px rather than inverting
+        ann.resize_from_corner(ResizeCorner::TopLeft, (500.0, 500.0));
+        assert_eq!(ann.bounding_box(), Some((196.0, 216.0, 200.0, 220.0)));
+    }
+
+    #[test]
+    fn resize_from_corner_preserves_arrow_direction_and_scales_freehand() {
+        let mut arrow = Annotation {
+            tool: Tool::Arrow,
+            points: vec![(10.0, 100.0), (110.0, 20.0)],
+            color: [0, 0, 255],
+            width: 4.0,
+            text: String::new(),
+            step: 0,
+        };
+        arrow.resize_from_corner(ResizeCorner::BottomRight, (210.0, 180.0));
+        // Still goes from bottom-left (10, 180) to top-right (210, 20)
+        assert!((arrow.points[0].0 - 10.0).abs() < 0.01);
+        assert!((arrow.points[0].1 - 180.0).abs() < 0.01);
+        assert!((arrow.points[1].0 - 210.0).abs() < 0.01);
+        assert!((arrow.points[1].1 - 20.0).abs() < 0.01);
+
+        let mut freehand = Annotation {
+            tool: Tool::Freehand,
+            points: vec![(0.0, 0.0), (50.0, 50.0), (100.0, 100.0)],
+            color: [0, 0, 0],
+            width: 2.0,
+            text: String::new(),
+            step: 0,
+        };
+        freehand.resize_from_corner(ResizeCorner::BottomRight, (200.0, 300.0));
+        assert!((freehand.points[1].0 - 100.0).abs() < 0.01);
+        assert!((freehand.points[1].1 - 150.0).abs() < 0.01);
+        assert_eq!(freehand.bounding_box(), Some((0.0, 0.0, 200.0, 300.0)));
+    }
+
+    #[test]
+    fn multiline_text_and_callout_bounding_box_scales_with_lines() {
+        let one_line = Annotation {
+            tool: Tool::Text,
+            points: vec![(10.0, 10.0)],
+            color: [0, 0, 0],
+            width: 4.0,
+            text: "Line 1".into(),
+            step: 0,
+        };
+        let three_lines = Annotation {
+            text: "Line 1\nLine 2\nLine 3".into(),
+            ..one_line.clone()
+        };
+        let (_, y0_a, _, y1_a) = one_line.bounding_box().unwrap();
+        let (_, y0_b, _, y1_b) = three_lines.bounding_box().unwrap();
+        assert!(((y1_b - y0_b) - (y1_a - y0_a) * 3.0).abs() < 0.01);
     }
 }

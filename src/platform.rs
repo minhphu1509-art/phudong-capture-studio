@@ -27,6 +27,55 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
+pub struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    use windows::core::w;
+
+    unsafe {
+        match CreateMutexW(None, false, w!("Local\\PhuDongCaptureStudio_SingleInstance")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(handle);
+                    if let Ok(hwnd) = FindWindowW(None, w!("PhuDong Capture Studio")) {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    return None;
+                }
+                Some(SingleInstanceGuard(handle))
+            }
+            Err(_) => Some(SingleInstanceGuard(HANDLE::default())),
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub struct SingleInstanceGuard;
+
+#[cfg(not(target_os = "windows"))]
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
+#[cfg(target_os = "windows")]
 pub fn exclude_window_from_capture(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{

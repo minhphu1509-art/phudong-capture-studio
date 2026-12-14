@@ -2,11 +2,12 @@ use crate::geometry::Rect;
 use crate::settings::{VideoFormat, VideoQuality, WebcamPosition};
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -48,6 +49,7 @@ pub struct RecordStats {
 pub struct RecorderHandle {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    supports_pause: bool,
     pub stats: Arc<Mutex<RecordStats>>,
     pub output: PathBuf,
     started: Instant,
@@ -62,10 +64,16 @@ impl RecorderHandle {
             + self.pause_started.map(|t| t.elapsed()).unwrap_or_default();
         self.started.elapsed().saturating_sub(paused)
     }
+    pub fn supports_pause(&self) -> bool {
+        self.supports_pause
+    }
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
     pub fn toggle_pause(&mut self) {
+        if !self.supports_pause() {
+            return;
+        }
         if self.is_paused() {
             if let Some(t) = self.pause_started.take() {
                 *self.paused_total.lock().unwrap() += t.elapsed();
@@ -564,15 +572,55 @@ fn poll_pressed_key_label() -> Option<String> {
     None
 }
 
+fn probe_hw_h264_encoder(ffmpeg: &Path, encoder: &str) -> bool {
+    hidden_command(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=256x256:r=1:d=0.1",
+            "-frames:v",
+            "1",
+            "-c:v",
+            encoder,
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn detect_hw_h264_encoder(ffmpeg: &Path) -> Option<&'static str> {
-    let out = hidden_command(ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    ["h264_nvenc", "h264_qsv", "h264_amf"]
-        .into_iter()
-        .find(|enc| text.contains(enc))
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<&'static str>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&cached) = guard.get(ffmpeg)
+    {
+        return cached;
+    }
+    let detected = (|| {
+        let out = hidden_command(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        ["h264_nvenc", "h264_qsv", "h264_amf"]
+            .into_iter()
+            .find(|&enc| text.contains(enc) && probe_hw_h264_encoder(ffmpeg, enc))
+    })();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(ffmpeg.to_path_buf(), detected);
+    }
+    detected
 }
 
 fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
@@ -820,6 +868,7 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
         paused_total.clone(),
     );
     let output = cfg.output.clone();
+    let supports_pause = config_supports_pause(&cfg);
     let thread = std::thread::spawn(move || -> Result<PathBuf> {
         if cfg.webcam_only {
             record_webcam_only_loop(cfg, ffmpeg, stop2, stats2)
@@ -830,6 +879,7 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
     Ok(RecorderHandle {
         stop,
         paused,
+        supports_pause,
         stats,
         output,
         started: Instant::now(),
@@ -837,6 +887,13 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
         pause_started: None,
         thread: Some(thread),
     })
+}
+
+fn config_supports_pause(cfg: &RecordConfig) -> bool {
+    !cfg.webcam_only
+        && cfg.audio_device.is_none()
+        && cfg.audio_device_2.is_none()
+        && cfg.webcam_device.is_none()
 }
 
 fn record_loop(
@@ -1599,6 +1656,57 @@ mod tests {
             auto_zoom: false,
             video_frame_color: None,
         }
+    }
+
+    #[test]
+    fn mp4_without_hw_encoder_falls_back_to_libx264() {
+        let mut cfg = config(VideoFormat::Mp4, VideoQuality::Balanced);
+        cfg.use_hw_encoder = true;
+        let args = encoder_args(&cfg, None);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "libx264"]));
+    }
+
+    #[test]
+    fn pause_support_requires_screen_only_recording() {
+        let screen_only = config(VideoFormat::Mp4, VideoQuality::Balanced);
+        assert!(config_supports_pause(&screen_only));
+
+        let mut with_audio = screen_only.clone();
+        with_audio.audio_device = Some("Mic".into());
+        assert!(!config_supports_pause(&with_audio));
+
+        let mut with_audio2 = screen_only.clone();
+        with_audio2.audio_device_2 = Some("System".into());
+        assert!(!config_supports_pause(&with_audio2));
+
+        let mut with_webcam = screen_only.clone();
+        with_webcam.webcam_device = Some("USB Camera".into());
+        assert!(!config_supports_pause(&with_webcam));
+
+        let mut webcam_only = screen_only.clone();
+        webcam_only.webcam_only = true;
+        assert!(!config_supports_pause(&webcam_only));
+
+        let mut handle = RecorderHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            supports_pause: false,
+            stats: Arc::new(Mutex::new(RecordStats::default())),
+            output: PathBuf::from("out.mp4"),
+            started: Instant::now(),
+            paused_total: Arc::new(Mutex::new(Duration::ZERO)),
+            pause_started: None,
+            thread: None,
+        };
+        assert!(!handle.supports_pause());
+        handle.toggle_pause();
+        assert!(!handle.is_paused());
+
+        handle.supports_pause = true;
+        handle.toggle_pause();
+        assert!(handle.is_paused());
+        handle.toggle_pause();
+        assert!(!handle.is_paused());
     }
 
     #[test]

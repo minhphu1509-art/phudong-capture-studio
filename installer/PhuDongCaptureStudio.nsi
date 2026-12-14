@@ -20,7 +20,7 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 ShowUninstDetails show
 
-VIProductVersion "1.1.1.0"
+VIProductVersion "1.1.0.0"
 VIAddVersionKey /LANG=1033 "ProductName" "${APP_NAME}"
 VIAddVersionKey /LANG=1033 "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=1033 "FileDescription" "${APP_NAME} Setup"
@@ -33,8 +33,6 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Chạy ${APP_NAME} ngay"
-!define MUI_FINISHPAGE_SHOWREADME "$INSTDIR\README.md"
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "Mở hướng dẫn sử dụng"
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -51,8 +49,15 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}
 !endif
 
 Section "Cài đặt ${APP_NAME}" SecInstall
+    ; Đóng tiến trình đang chạy (kể cả ở khay hệ thống) trước khi ghi đè file
+    nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
+    Pop $0
+    Pop $1
+    Sleep 300
+
     SetOutPath "$INSTDIR"
     File "${APP_EXE_PATH}"
+    File "..\assets\icon.ico"
     File "..\README.md"
     File "..\THIRD_PARTY_NOTICES.md"
 
@@ -81,6 +86,12 @@ Section "Cài đặt ${APP_NAME}" SecInstall
 SectionEnd
 
 Section "Uninstall"
+    ; Đóng tiến trình đang chạy (kể cả ở khay hệ thống) trước khi gỡ cài đặt
+    nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
+    Pop $0
+    Pop $1
+    Sleep 300
+
     Delete "$DESKTOP\${APP_NAME}.lnk"
     Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
     Delete "$SMPROGRAMS\${APP_NAME}\Gỡ cài đặt ${APP_NAME}.lnk"
@@ -89,11 +100,13 @@ Section "Uninstall"
     Delete "$INSTDIR\tools\README.txt"
     RMDir "$INSTDIR\tools"
     Delete "$INSTDIR\${APP_EXE}"
+    Delete "$INSTDIR\icon.ico"
     Delete "$INSTDIR\README.md"
     Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
     Delete "$INSTDIR\Uninstall.exe"
     RMDir "$INSTDIR"
 
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
     DeleteRegKey HKCU "${UNINSTALL_REG_KEY}"
     DeleteRegKey HKCU "${APP_REG_KEY}"
 SectionEnd

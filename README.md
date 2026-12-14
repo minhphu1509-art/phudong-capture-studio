@@ -6,6 +6,24 @@
 
 Phần mềm chụp màn hình và quay video màn hình native bằng **Rust** cho Windows 10/11, giao diện **Ant Design 5.x** hiện đại (hỗ trợ cả chế độ Sáng/Tối), tối ưu hiệu năng và trải nghiệm người dùng.
 
+## Cài đặt & Bắt đầu nhanh
+
+### 1. Chọn bản cài đặt
+- **Bản cài đặt (`PhuDongCaptureStudio-Setup-*.exe`)** — *Khuyên dùng*: Chạy trực tiếp (không cần quyền Admin), tự tạo shortcut trên Desktop & Start Menu, hỗ trợ gỡ cài đặt sạch qua Windows Settings.
+- **Bản Portable (`PhuDongCaptureStudio-Portable-*.zip`)**: Giải nén vào thư mục bất kỳ và chạy `PhuDongCaptureStudio.exe`, không ghi registry cài đặt.
+
+### 2. Bật quay video (FFmpeg) & OCR (Tesseract)
+- **FFmpeg (quay MP4/WebM/GIF, cắt video, xuất GIF)**: Mở mục **Cài đặt** trong ứng dụng và bấm nút **Tải FFmpeg tự động (1-click)** để tải và cài đặt vào thư mục `tools\ffmpeg.exe` (hoặc đặt sẵn `ffmpeg.exe` cạnh ứng dụng).
+- **Tesseract OCR (nhận dạng văn bản ngoại tuyến)**: Tùy chọn — cài đặt [Tesseract OCR cho Windows](https://github.com/UB-Mannheim/tesseract/wiki) (kèm gói ngôn ngữ `vie` / `eng`), sau đó ứng dụng tự nhận diện hoặc chọn đường dẫn `tesseract.exe` trong **Cài đặt**.
+
+### 3. Phím tắt toàn cục mặc định
+| Phím tắt | Chức năng |
+| --- | --- |
+| `PrintScreen` | Chụp vùng thông minh (click bắt cửa sổ hoặc kéo chọn vùng) |
+| `Ctrl + PrintScreen` | Chụp toàn màn hình |
+| `Alt + PrintScreen` | Chụp cửa sổ đang hoạt động |
+| `Shift + PrintScreen` | Bắt đầu / Dừng quay video màn hình |
+
 ## Tính năng nổi bật
 
 ### Chụp màn hình

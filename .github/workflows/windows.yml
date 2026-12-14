@@ -1,13 +1,21 @@
 name: Windows build
+
 on:
   push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
   workflow_dispatch:
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --release
       - name: Build
@@ -15,11 +23,63 @@ jobs:
       - name: Package portable
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist\portable | Out-Null
+          New-Item -ItemType Directory -Force dist\portable\tools | Out-Null
           Copy-Item target\release\PhuDongCaptureStudio.exe dist\portable\
           Copy-Item README.md dist\portable\
+          Copy-Item THIRD_PARTY_NOTICES.md dist\portable\
+          Copy-Item installer\tools-README.txt dist\portable\tools\README.txt
           Compress-Archive -Path dist\portable\* -DestinationPath dist\PhuDongCaptureStudio-Portable.zip -Force
       - uses: actions/upload-artifact@v4
         with:
           name: PhuDongCaptureStudio-Windows
           path: dist/PhuDongCaptureStudio-Portable.zip
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          New-Item -ItemType Directory -Force dist\portable\tools | Out-Null
+          Copy-Item target\release\PhuDongCaptureStudio.exe dist\portable\
+          Copy-Item README.md dist\portable\
+          Copy-Item THIRD_PARTY_NOTICES.md dist\portable\
+          Copy-Item installer\tools-README.txt dist\portable\tools\README.txt
+          Compress-Archive -Path dist\portable\* -DestinationPath "dist\PhuDongCaptureStudio-Portable-$version.zip" -Force
+      - name: Build NSIS Setup installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y
+            $env:PATH = "C:\Program Files (x86)\NSIS;$env:PATH"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exePath = (Resolve-Path "target\release\PhuDongCaptureStudio.exe").Path
+          makensis "/DAPP_EXE_PATH=$exePath" "installer\PhuDongCaptureStudio.nsi"
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path dist -File | Where-Object { $_.Extension -in '.exe', '.zip' } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/PhuDongCaptureStudio-Setup-*.exe
+            dist/PhuDongCaptureStudio-Portable-*.zip
+            dist/SHA256SUMS.txt

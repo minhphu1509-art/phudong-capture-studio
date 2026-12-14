@@ -180,6 +180,10 @@ fn main() -> anyhow::Result<()> {
     if run_cli(&args)? {
         return Ok(());
     }
+    let _instance_guard = match phudong_capture_studio::platform::acquire_single_instance() {
+        Some(g) => g,
+        None => return Ok(()),
+    };
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))
         .map(|img| {
             let rgba = img.to_rgba8();
