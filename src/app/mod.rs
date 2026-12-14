@@ -74,10 +74,12 @@ enum AppEvent {
     Status(String),
     Devices(Vec<String>, Vec<String>),
     OcrDone(Result<String, String>),
+    RecordStarted(Result<RecorderHandle, String>),
     RecordStopped(Result<PathBuf, String>),
     ThumbnailReady(PathBuf, RgbaImage),
     VideoToolDone(Result<PathBuf, String>),
     FfmpegDownloaded(Result<PathBuf, String>),
+    FfmpegVersion(String, Option<String>),
 }
 
 struct OverlayState {
@@ -108,7 +110,9 @@ pub struct CaptureApp {
     overlay: Option<OverlayState>,
     pending_record: Option<(Instant, RecordConfig)>,
     recorder: Option<RecorderHandle>,
+    starting_record: bool,
     stopping_record: bool,
+    last_record_stats: recorder::RecordStats,
     record_source: RecordSource,
     audio_devices: Vec<String>,
     video_devices: Vec<String>,
@@ -116,6 +120,9 @@ pub struct CaptureApp {
     webcam_preview_tex: Option<TextureHandle>,
     webcam_bubble_float: bool,
     ffmpeg_downloading: bool,
+    cached_ffmpeg_version: Option<String>,
+    ffmpeg_checked_path: String,
+    ffmpeg_checking: bool,
     // Editor
     editor_tab: EditorTab,
     current_image: Option<RgbaImage>,
@@ -189,7 +196,9 @@ impl CaptureApp {
             overlay: None,
             pending_record: None,
             recorder: None,
+            starting_record: false,
             stopping_record: false,
+            last_record_stats: recorder::RecordStats::default(),
             record_source: RecordSource::FullScreen,
             audio_devices: Vec::new(),
             video_devices: Vec::new(),
@@ -197,6 +206,9 @@ impl CaptureApp {
             webcam_preview_tex: None,
             webcam_bubble_float: false,
             ffmpeg_downloading: false,
+            cached_ffmpeg_version: None,
+            ffmpeg_checked_path: String::new(),
+            ffmpeg_checking: false,
             editor_tab: EditorTab::Annotate,
             current_image: None,
             current_source: String::new(),
@@ -246,7 +258,21 @@ impl CaptureApp {
             app.status = app.platform.status.clone();
         }
         app.select_first_browser();
+        app.refresh_ffmpeg_version(&cc.egui_ctx);
         app
+    }
+
+    fn refresh_ffmpeg_version(&mut self, ctx: &egui::Context) {
+        let path = self.settings.ffmpeg_path.clone();
+        self.ffmpeg_checked_path = path.clone();
+        self.ffmpeg_checking = true;
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let ver = recorder::ffmpeg_version(&path);
+            let _ = tx.send(AppEvent::FfmpegVersion(path, ver));
+            ctx2.request_repaint();
+        });
     }
 
     fn tokens(&self) -> AntTokens {
@@ -497,7 +523,6 @@ impl CaptureApp {
                 (cx.max(m.x as f32 + 12.0), m.y as f32 + 8.0)
             })
             .unwrap_or((240.0, 8.0));
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
@@ -505,6 +530,7 @@ impl CaptureApp {
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 44.0)));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(bar_w, bar_h)));
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         self.set_status("Đã thu gọn thành thanh công cụ nổi phía trên");
     }
 
@@ -600,6 +626,10 @@ impl CaptureApp {
                         {
                             self.stop_recording(&ctx);
                         }
+                    } else if self.starting_record {
+                        ant_tag(ui, "Đang khởi động…", tokens.warning, tokens.warning_bg);
+                    } else if self.stopping_record {
+                        ant_tag(ui, "Đang lưu…", tokens.primary, tokens.primary_bg);
                     } else if let Some((deadline, _)) = &self.pending_record {
                         let remain =
                             deadline.saturating_duration_since(Instant::now()).as_secs() + 1;
@@ -968,12 +998,18 @@ impl CaptureApp {
     }
 
     fn queue_record(&mut self, ctx: &egui::Context, region: Option<CaptureRect>) {
+        if self.starting_record || self.stopping_record {
+            return;
+        }
         if self.recorder.is_some() {
             self.stop_recording(ctx);
             return;
         }
-        // Release DirectShow webcam before FFmpeg recording opens it.
-        if self.settings.webcam_enabled || self.record_source == RecordSource::WebcamOnly {
+        // Release DirectShow webcam (or idle preview) before FFmpeg recording opens it.
+        if self.settings.webcam_enabled
+            || self.record_source == RecordSource::WebcamOnly
+            || !self.webcam_bubble_float
+        {
             self.stop_webcam_preview();
         }
         let cfg = self.record_config(region);
@@ -1155,18 +1191,18 @@ impl CaptureApp {
                         drag_start: None,
                         drag_current: None,
                     });
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
                     if let Some(mon) = self.monitors.get(monitor_index) {
                         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
                             mon.x as f32,
                             mon.y as f32,
                         )));
                     }
-                    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
                         egui::WindowLevel::AlwaysOnTop,
                     ));
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 AppEvent::Error(msg) => {
@@ -1207,8 +1243,20 @@ impl CaptureApp {
                         Err(e) => self.set_error(e),
                     }
                 }
+                AppEvent::RecordStarted(res) => {
+                    self.starting_record = false;
+                    match res {
+                        Ok(handle) => {
+                            self.last_record_stats = recorder::RecordStats::default();
+                            self.set_status(format!("Đang quay: {}", handle.output.display()));
+                            self.recorder = Some(handle);
+                        }
+                        Err(e) => self.set_error(format!("Không quay được: {e}")),
+                    }
+                }
                 AppEvent::RecordStopped(res) => {
                     self.stopping_record = false;
+                    self.last_record_stats = recorder::RecordStats::default();
                     match res {
                         Ok(path) => {
                             self.history_loaded = false;
@@ -1239,9 +1287,16 @@ impl CaptureApp {
                         Ok(path) => {
                             self.settings.ffmpeg_path = path.to_string_lossy().to_string();
                             let _ = self.settings.save();
+                            self.refresh_ffmpeg_version(ctx);
                             self.set_status(format!("Đã tải xong FFmpeg: {}", path.display()));
                         }
                         Err(e) => self.set_error(e),
+                    }
+                }
+                AppEvent::FfmpegVersion(path, ver) => {
+                    if path == self.settings.ffmpeg_path {
+                        self.cached_ffmpeg_version = ver;
+                        self.ffmpeg_checking = false;
                     }
                 }
             }
@@ -1249,17 +1304,20 @@ impl CaptureApp {
         for cmd in self.platform.poll() {
             self.handle_command(ctx, cmd);
         }
-        if let Some((deadline, _)) = &self.pending_record
+        if !self.starting_record
+            && let Some((deadline, _)) = &self.pending_record
             && Instant::now() >= *deadline
         {
             let (_, cfg) = self.pending_record.take().unwrap();
-            match recorder::start_recording(cfg) {
-                Ok(handle) => {
-                    self.set_status(format!("Đang quay: {}", handle.output.display()));
-                    self.recorder = Some(handle);
-                }
-                Err(e) => self.set_error(format!("Không quay được: {e:#}")),
-            }
+            self.starting_record = true;
+            self.set_status("Đang khởi động bộ quay video…");
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            std::thread::spawn(move || {
+                let res = recorder::start_recording(cfg).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(AppEvent::RecordStarted(res));
+                ctx2.request_repaint();
+            });
         }
     }
 
@@ -1583,6 +1641,17 @@ impl CaptureApp {
         );
         ui.add_space(12.0);
 
+        if self.starting_record {
+            ant_card(ui, &tokens, |ui| {
+                ui.label(
+                    RichText::new("Đang khởi động bộ quay video, vui lòng chờ trong giây lát…")
+                        .size(16.0)
+                        .strong(),
+                );
+            });
+            return;
+        }
+
         if self.stopping_record {
             ant_card(ui, &tokens, |ui| {
                 ui.label(
@@ -1594,12 +1663,17 @@ impl CaptureApp {
             return;
         }
 
+        if let Some(rec) = &self.recorder
+            && let Ok(guard) = rec.stats.try_lock()
+        {
+            self.last_record_stats = guard.clone();
+        }
         let rec_info = self.recorder.as_ref().map(|rec| {
             (
                 rec.is_paused(),
                 rec.elapsed(),
                 rec.output.clone(),
-                rec.stats.lock().unwrap().clone(),
+                self.last_record_stats.clone(),
             )
         });
         if let Some((is_paused, elapsed, output, stats)) = rec_info {
@@ -1726,21 +1800,29 @@ impl CaptureApp {
                         });
                 }
                 ui.add_space(10.0);
-                match recorder::ffmpeg_version(&self.settings.ffmpeg_path) {
-                    Some(v) => ant_alert(
+                if self.ffmpeg_checking {
+                    ant_alert(
+                        ui,
+                        "Đang kiểm tra FFmpeg…",
+                        tokens.primary,
+                        tokens.primary_bg,
+                    );
+                } else if let Some(v) = &self.cached_ffmpeg_version {
+                    ant_alert(
                         ui,
                         &format!("FFmpeg sẵn sàng: {v}"),
                         tokens.success,
                         tokens.success_bg,
-                    ),
-                    None => {
-                        ant_alert(
-                            ui,
-                            "Chưa tìm thấy FFmpeg. Đặt ffmpeg.exe cạnh ứng dụng hoặc bấm tải tự động bên dưới.",
-                            tokens.warning,
-                            tokens.warning_bg,
-                        );
-                        ui.add_space(6.0);
+                    );
+                } else {
+                    ant_alert(
+                        ui,
+                        "Chưa tìm thấy FFmpeg. Đặt ffmpeg.exe cạnh ứng dụng hoặc bấm tải tự động bên dưới.",
+                        tokens.warning,
+                        tokens.warning_bg,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
                                 !self.ffmpeg_downloading,
@@ -1754,7 +1836,10 @@ impl CaptureApp {
                         {
                             self.start_download_ffmpeg(&ctx);
                         }
-                    }
+                        if ui.button("Kiểm tra lại").clicked() {
+                            self.refresh_ffmpeg_version(&ctx);
+                        }
+                    });
                 }
                 if let Some(tex) = &self.webcam_preview_tex {
                     ui.add_space(10.0);
@@ -2415,47 +2500,69 @@ impl CaptureApp {
                     &mut self.settings.minimize_to_tray,
                     "Đóng cửa sổ thì thu vào khay hệ thống",
                 );
+                let ctx = ui.ctx().clone();
                 ui.horizontal(|ui| {
                     ui.label("Đường dẫn FFmpeg:");
-                    ui.text_edit_singleline(&mut self.settings.ffmpeg_path);
+                    let path_resp = ui.text_edit_singleline(&mut self.settings.ffmpeg_path);
+                    if path_resp.lost_focus()
+                        && self.settings.ffmpeg_path != self.ffmpeg_checked_path
+                    {
+                        self.refresh_ffmpeg_version(&ctx);
+                    }
                     if ui.button("Chọn ffmpeg.exe…").clicked()
                         && let Some(file) = rfd::FileDialog::new()
                             .add_filter("FFmpeg", &["exe"])
                             .pick_file()
                     {
                         self.settings.ffmpeg_path = file.to_string_lossy().to_string();
+                        self.refresh_ffmpeg_version(&ctx);
+                    }
+                    if ui
+                        .add_enabled(!self.ffmpeg_checking, egui::Button::new("Kiểm tra"))
+                        .clicked()
+                    {
+                        self.refresh_ffmpeg_version(&ctx);
                     }
                 });
-                match recorder::ffmpeg_version(&self.settings.ffmpeg_path) {
-                    Some(v) => ant_alert(ui, &v, tokens.success, tokens.success_bg),
-                    None => {
-                        ant_alert(
-                            ui,
-                            "Chưa tìm thấy FFmpeg (cần để quay MP4/WebM/GIF)",
-                            tokens.warning,
-                            tokens.warning_bg,
-                        );
-                        ui.add_space(4.0);
-                        let ctx = ui.ctx().clone();
-                        if ui
-                            .add_enabled(
-                                !self.ffmpeg_downloading,
-                                egui::Button::new(if self.ffmpeg_downloading {
-                                    "Đang tải FFmpeg…"
-                                } else {
-                                    "Tự tải FFmpeg (1-click)"
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.start_download_ffmpeg(&ctx);
-                        }
+                if self.ffmpeg_checking {
+                    ant_alert(
+                        ui,
+                        "Đang kiểm tra FFmpeg…",
+                        tokens.primary,
+                        tokens.primary_bg,
+                    );
+                } else if let Some(v) = &self.cached_ffmpeg_version {
+                    ant_alert(ui, v, tokens.success, tokens.success_bg);
+                } else {
+                    ant_alert(
+                        ui,
+                        "Chưa tìm thấy FFmpeg (cần để quay MP4/WebM/GIF)",
+                        tokens.warning,
+                        tokens.warning_bg,
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add_enabled(
+                            !self.ffmpeg_downloading,
+                            egui::Button::new(if self.ffmpeg_downloading {
+                                "Đang tải FFmpeg…"
+                            } else {
+                                "Tự tải FFmpeg (1-click)"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.start_download_ffmpeg(&ctx);
                     }
                 }
             });
 
             ui.add_space(12.0);
             if ant_primary_button(ui, &tokens, "Lưu cài đặt", Vec2::new(200.0, 38.0)).clicked() {
+                let ctx = ui.ctx().clone();
+                if self.settings.ffmpeg_path != self.ffmpeg_checked_path {
+                    self.refresh_ffmpeg_version(&ctx);
+                }
                 match self.settings.save() {
                     Ok(()) => self.set_status("Đã lưu cài đặt"),
                     Err(e) => self.set_error(format!("Lưu cài đặt lỗi: {e:#}")),
@@ -3548,11 +3655,29 @@ impl eframe::App for CaptureApp {
                 self.set_error(err);
             }
             if let Some(img) = img {
-                self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", &img));
+                if let Some(tex) = &mut self.webcam_preview_tex {
+                    let color = ColorImage::from_rgba_unmultiplied(
+                        [img.width() as usize, img.height() as usize],
+                        img.as_raw(),
+                    );
+                    tex.set(
+                        color,
+                        TextureOptions {
+                            magnification: TextureFilter::Nearest,
+                            minification: TextureFilter::Linear,
+                            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                            mipmap_mode: Some(TextureFilter::Linear),
+                        },
+                    );
+                } else {
+                    self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", &img));
+                }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.pending_record.is_some() || self.starting_record || self.stopping_record {
+            ctx.request_repaint_after(Duration::from_millis(100));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if ui.input(|i| i.viewport().close_requested())

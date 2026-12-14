@@ -88,6 +88,64 @@ impl RecorderHandle {
     }
 }
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+#[cfg(target_os = "windows")]
+struct TimerResolutionGuard;
+
+#[cfg(target_os = "windows")]
+impl TimerResolutionGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeEndPeriod(uPeriod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+fn sleep_until_precise(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline - now;
+        if rem > Duration::from_millis(2) {
+            std::thread::sleep(rem - Duration::from_millis(1));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !configured.trim().is_empty() {
@@ -102,7 +160,7 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
     }
     candidates.push(PathBuf::from("ffmpeg"));
     candidates.into_iter().find(|p| {
-        Command::new(p)
+        hidden_command(p)
             .arg("-version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -114,7 +172,7 @@ pub fn find_ffmpeg(configured: &str) -> Option<PathBuf> {
 
 pub fn ffmpeg_version(configured: &str) -> Option<String> {
     let path = find_ffmpeg(configured)?;
-    let out = Command::new(path).arg("-version").output().ok()?;
+    let out = hidden_command(path).arg("-version").output().ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()
@@ -124,7 +182,7 @@ pub fn ffmpeg_version(configured: &str) -> Option<String> {
 /// Parse `ffmpeg -list_devices` (Windows DirectShow) output.
 pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)> {
     let ffmpeg = find_ffmpeg(configured).context("Chưa tìm thấy FFmpeg")?;
-    let out = Command::new(ffmpeg)
+    let out = hidden_command(ffmpeg)
         .args([
             "-hide_banner",
             "-list_devices",
@@ -173,13 +231,28 @@ pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)
 
 fn draw_cursor_highlight(raw: &mut [u8], width: u32, height: u32, cx: i32, cy: i32) {
     let r = 26i32;
-    for y in (cy - r - 3)..=(cy + r + 3) {
-        for x in (cx - r - 3)..=(cx + r + 3) {
-            if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
+    let pad = r + 4;
+    let x0 = (cx - pad).max(0);
+    let y0 = (cy - pad).max(0);
+    let x1 = (cx + pad).min(width as i32 - 1);
+    let y1 = (cy + pad).min(height as i32 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let outer_sq = (r + 4) * (r + 4);
+    let inner_ring_sq = (r - 4) * (r - 4);
+    let dot_sq = 5 * 5;
+    for y in y0..=y1 {
+        let dy = y - cy;
+        let dy2 = dy * dy;
+        let row = (y as u32 * width) as usize;
+        for x in x0..=x1 {
+            let dx = x - cx;
+            let d2 = dx * dx + dy2;
+            if d2 > outer_sq || (d2 < inner_ring_sq && d2 > dot_sq) {
                 continue;
             }
-            let d = (((x - cx) as f32).powi(2) + ((y - cy) as f32).powi(2)).sqrt();
-            let idx = ((y as u32 * width + x as u32) * 4) as usize;
+            let d = (d2 as f32).sqrt();
             let ring = (3.5 - (d - r as f32).abs()).clamp(0.0, 1.0);
             let dot = (4.5 - d).clamp(0.0, 1.0);
             let (color, coverage) = if ring >= dot {
@@ -188,11 +261,13 @@ fn draw_cursor_highlight(raw: &mut [u8], width: u32, height: u32, cx: i32, cy: i
                 ([255, 255, 255], dot)
             };
             if coverage > 0.0 {
-                for i in 0..3 {
-                    raw[idx + i] = (color[i] as f32 * coverage
-                        + raw[idx + i] as f32 * (1.0 - coverage))
-                        .round() as u8;
-                }
+                let idx = (row + x as usize) * 4;
+                let inv = 1.0 - coverage;
+                raw[idx] = (color[0] as f32 * coverage + raw[idx] as f32 * inv).round() as u8;
+                raw[idx + 1] =
+                    (color[1] as f32 * coverage + raw[idx + 1] as f32 * inv).round() as u8;
+                raw[idx + 2] =
+                    (color[2] as f32 * coverage + raw[idx + 2] as f32 * inv).round() as u8;
                 raw[idx + 3] = 255;
             }
         }
@@ -211,19 +286,36 @@ fn draw_click_ripple(
     let radius = 10.0 + progress * 36.0;
     let fade = (1.0 - progress).clamp(0.0, 1.0);
     let r_i = radius.ceil() as i32 + 4;
-    for y in (cy - r_i)..=(cy + r_i) {
-        for x in (cx - r_i)..=(cx + r_i) {
-            if x < 0 || y < 0 || x as u32 >= width || y as u32 >= height {
+    let x0 = (cx - r_i).max(0);
+    let y0 = (cy - r_i).max(0);
+    let x1 = (cx + r_i).min(width as i32 - 1);
+    let y1 = (cy + r_i).min(height as i32 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let min_r = (radius - 3.0).max(0.0);
+    let max_r = radius + 3.0;
+    let min_sq = (min_r * min_r) as i32;
+    let max_sq = (max_r * max_r).ceil() as i32;
+    let fade_scale = fade * 0.85;
+    for y in y0..=y1 {
+        let dy = y - cy;
+        let dy2 = dy * dy;
+        let row = (y as u32 * width) as usize;
+        for x in x0..=x1 {
+            let dx = x - cx;
+            let d2 = dx * dx + dy2;
+            if d2 < min_sq || d2 > max_sq {
                 continue;
             }
-            let d = (((x - cx) as f32).powi(2) + ((y - cy) as f32).powi(2)).sqrt();
-            let ring = (2.6 - (d - radius).abs()).clamp(0.0, 1.0) * fade * 0.85;
+            let d = (d2 as f32).sqrt();
+            let ring = (2.6 - (d - radius).abs()).clamp(0.0, 1.0) * fade_scale;
             if ring > 0.01 {
-                let idx = ((y as u32 * width + x as u32) * 4) as usize;
-                for i in 0..3 {
-                    raw[idx + i] =
-                        (color[i] as f32 * ring + raw[idx + i] as f32 * (1.0 - ring)).round() as u8;
-                }
+                let idx = (row + x as usize) * 4;
+                let inv = 1.0 - ring;
+                raw[idx] = (color[0] as f32 * ring + raw[idx] as f32 * inv).round() as u8;
+                raw[idx + 1] = (color[1] as f32 * ring + raw[idx + 1] as f32 * inv).round() as u8;
+                raw[idx + 2] = (color[2] as f32 * ring + raw[idx + 2] as f32 * inv).round() as u8;
                 raw[idx + 3] = 255;
             }
         }
@@ -309,7 +401,12 @@ fn apply_smooth_zoom(
     cx: f32,
     cy: f32,
 ) {
-    dst.resize((width * height * 4) as usize, 255);
+    let w = width as usize;
+    let h = height as usize;
+    dst.resize(w * h * 4, 255);
+    if w == 0 || h == 0 {
+        return;
+    }
     let vw = (width as f32 / zoom).max(2.0);
     let vh = (height as f32 / zoom).max(2.0);
     let left = (cx - vw * 0.5).clamp(0.0, (width as f32 - vw).max(0.0));
@@ -318,30 +415,43 @@ fn apply_smooth_zoom(
     let sy = vh / height as f32;
     let max_x = width - 1;
     let max_y = height - 1;
+
+    // Precompute horizontal sample offsets and 8-bit fixed-point weights once per frame.
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(w);
+    for x in 0..width {
+        let fx = left + x as f32 * sx;
+        let x0 = (fx as u32).min(max_x);
+        let x1 = (x0 + 1).min(max_x);
+        let wx = ((fx - x0 as f32) * 256.0) as u32;
+        x_lut.push(((x0 as usize) * 4, (x1 as usize) * 4, wx));
+    }
+
+    let stride = w * 4;
     for y in 0..height {
         let fy = top + y as f32 * sy;
         let y0 = (fy as u32).min(max_y);
         let y1 = (y0 + 1).min(max_y);
-        let wy = fy - y0 as f32;
-        let row0 = (y0 * width * 4) as usize;
-        let row1 = (y1 * width * 4) as usize;
-        let drow = (y * width * 4) as usize;
-        for x in 0..width {
-            let fx = left + x as f32 * sx;
-            let x0 = (fx as u32).min(max_x);
-            let x1 = (x0 + 1).min(max_x);
-            let wx = fx - x0 as f32;
-            let i00 = row0 + (x0 * 4) as usize;
-            let i10 = row0 + (x1 * 4) as usize;
-            let i01 = row1 + (x0 * 4) as usize;
-            let i11 = row1 + (x1 * 4) as usize;
-            let di = drow + (x * 4) as usize;
-            for c in 0..3 {
-                let top_v = src[i00 + c] as f32 * (1.0 - wx) + src[i10 + c] as f32 * wx;
-                let bot_v = src[i01 + c] as f32 * (1.0 - wx) + src[i11 + c] as f32 * wx;
-                dst[di + c] = (top_v * (1.0 - wy) + bot_v * wy).round() as u8;
-            }
-            dst[di + 3] = 255;
+        let wy = ((fy - y0 as f32) * 256.0) as u32;
+        let iwy = 256 - wy;
+        let row0 = &src[(y0 as usize) * stride..(y0 as usize + 1) * stride];
+        let row1 = &src[(y1 as usize) * stride..(y1 as usize + 1) * stride];
+        let drow = &mut dst[(y as usize) * stride..(y as usize + 1) * stride];
+        for (x, &(o0, o1, wx)) in x_lut.iter().enumerate() {
+            let iwx = 256 - wx;
+            let di = x * 4;
+            let t0 = row0[o0] as u32 * iwx + row0[o1] as u32 * wx;
+            let b0 = row1[o0] as u32 * iwx + row1[o1] as u32 * wx;
+            drow[di] = ((t0 * iwy + b0 * wy + 32_768) >> 16) as u8;
+
+            let t1 = row0[o0 + 1] as u32 * iwx + row0[o1 + 1] as u32 * wx;
+            let b1 = row1[o0 + 1] as u32 * iwx + row1[o1 + 1] as u32 * wx;
+            drow[di + 1] = ((t1 * iwy + b1 * wy + 32_768) >> 16) as u8;
+
+            let t2 = row0[o0 + 2] as u32 * iwx + row0[o1 + 2] as u32 * wx;
+            let b2 = row1[o0 + 2] as u32 * iwx + row1[o1 + 2] as u32 * wx;
+            drow[di + 2] = ((t2 * iwy + b2 * wy + 32_768) >> 16) as u8;
+
+            drow[di + 3] = 255;
         }
     }
 }
@@ -423,7 +533,7 @@ fn poll_pressed_key_label() -> Option<String> {
 }
 
 fn detect_hw_h264_encoder(ffmpeg: &Path) -> Option<&'static str> {
-    let out = Command::new(ffmpeg)
+    let out = hidden_command(ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
         .ok()?;
@@ -435,6 +545,7 @@ fn detect_hw_h264_encoder(ffmpeg: &Path) -> Option<&'static str> {
 
 fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
     let bitrate = format!("{}k", cfg.bitrate_kbps);
+    let gop = cfg.fps.max(1).saturating_mul(2).to_string();
     match cfg.format {
         VideoFormat::Mp4 => {
             if let Some(enc) = hw_encoder {
@@ -447,6 +558,8 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
                     bitrate,
                     "-bufsize".into(),
                     format!("{}k", cfg.bitrate_kbps.saturating_mul(2)),
+                    "-g".into(),
+                    gop,
                     "-pix_fmt".into(),
                     "yuv420p".into(),
                     "-movflags".into(),
@@ -454,9 +567,9 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
                 ];
             }
             let (preset, crf) = match cfg.quality {
-                VideoQuality::Sharp => ("slow", "16"),
-                VideoQuality::Balanced => ("medium", "20"),
-                VideoQuality::Compact => ("veryfast", "24"),
+                VideoQuality::Sharp => ("veryfast", "16"),
+                VideoQuality::Balanced => ("superfast", "20"),
+                VideoQuality::Compact => ("ultrafast", "24"),
             };
             vec![
                 "-c:v".into(),
@@ -464,11 +577,13 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
                 "-preset".into(),
                 preset.into(),
                 "-tune".into(),
-                "animation".into(),
+                "zerolatency".into(),
                 "-profile:v".into(),
                 "high".into(),
                 "-crf".into(),
                 crf.into(),
+                "-g".into(),
+                gop,
                 "-maxrate".into(),
                 bitrate.clone(),
                 "-bufsize".into(),
@@ -487,9 +602,9 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
         }
         VideoFormat::WebM => {
             let (deadline, cpu_used, crf) = match cfg.quality {
-                VideoQuality::Sharp => ("good", "2", "18"),
-                VideoQuality::Balanced => ("good", "4", "24"),
-                VideoQuality::Compact => ("realtime", "6", "30"),
+                VideoQuality::Sharp => ("realtime", "5", "20"),
+                VideoQuality::Balanced => ("realtime", "6", "24"),
+                VideoQuality::Compact => ("realtime", "8", "30"),
             };
             vec![
                 "-c:v".into(),
@@ -506,6 +621,8 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
                 crf.into(),
                 "-b:v".into(),
                 bitrate,
+                "-g".into(),
+                gop,
                 "-pix_fmt".into(),
                 "yuv420p".into(),
                 "-color_primaries".into(),
@@ -524,8 +641,10 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     if let Some(parent) = cfg.output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = hidden_command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-fflags", "+nobuffer"])
+        .args(["-thread_queue_size", "64"])
         .args(["-f", "rawvideo", "-pixel_format", "rgba"])
         .arg("-video_size")
         .arg(format!("{width}x{height}"))
@@ -537,18 +656,18 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
     let mut webcam_index = None;
     if let Some(device) = &cfg.webcam_device {
         #[cfg(target_os = "windows")]
-        cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+        cmd.args(["-thread_queue_size", "64", "-f", "dshow", "-i", &format!("video={device}")]);
         #[cfg(not(target_os = "windows"))]
-        cmd.args(["-f", "v4l2", "-i", device]);
+        cmd.args(["-thread_queue_size", "64", "-f", "v4l2", "-i", device]);
         webcam_index = Some(input_index);
         input_index += 1;
     }
     for dev in [&cfg.audio_device, &cfg.audio_device_2] {
         if let Some(device) = dev {
             #[cfg(target_os = "windows")]
-            cmd.args(["-f", "dshow", "-i", &format!("audio={device}")]);
+            cmd.args(["-thread_queue_size", "512", "-f", "dshow", "-i", &format!("audio={device}")]);
             #[cfg(not(target_os = "windows"))]
-            cmd.args(["-f", "pulse", "-i", device]);
+            cmd.args(["-thread_queue_size", "512", "-f", "pulse", "-i", device]);
             audio_indices.push(input_index);
             input_index += 1;
         }
@@ -631,11 +750,6 @@ fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> R
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     cmd.spawn().context("Không khởi động được FFmpeg")
 }
 
@@ -681,13 +795,16 @@ fn record_loop(
     stats: Arc<Mutex<RecordStats>>,
     paused_total: Arc<Mutex<Duration>>,
 ) -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let _timer_guard = TimerResolutionGuard::new();
+
     let monitor = crate::capture::monitor_by_index(cfg.monitor_index)?;
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     let (recorder, frames) = {
         let mut options = xcap::VideoRecorderOptions::default()
             .fps(cfg.fps)
-            .channel_capacity(2)
-            .buffer_pool(xcap::FrameBufferPool::new(4));
+            .channel_capacity(4)
+            .buffer_pool(xcap::FrameBufferPool::new(8));
         if let Some(r) = cfg.region {
             options = options.region(xcap::CaptureRegion {
                 x: r.x,
@@ -740,6 +857,30 @@ fn record_loop(
         }
         let mut child = spawn_ffmpeg(&ffmpeg, &cfg, width, height)?;
         let mut stdin = child.stdin.take().context("FFmpeg stdin không khả dụng")?;
+        // Drain stderr concurrently so FFmpeg can never deadlock on a full stderr pipe.
+        let stderr_handle = child.stderr.take().map(|mut stderr| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        });
+        // Dedicated pipe-writer thread with buffer recycling so stdin.write_all never stalls frame pacing.
+        let (tx_write, rx_write) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+        let (tx_recycle, rx_recycle) = std::sync::mpsc::channel::<Vec<u8>>();
+        let writer_failed = Arc::new(AtomicBool::new(false));
+        let writer_failed_bg = writer_failed.clone();
+        let writer_thread = std::thread::spawn(move || {
+            while let Ok(buf) = rx_write.recv() {
+                if stdin.write_all(&buf).is_err() {
+                    writer_failed_bg.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let _ = tx_recycle.send(buf);
+            }
+            drop(stdin);
+        });
+
         let frame_duration = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
         let need_pointer = cfg.cursor_highlight || cfg.click_ripple || cfg.auto_zoom;
         let mut enigo = if need_pointer {
@@ -753,7 +894,6 @@ fn record_loop(
             .unwrap_or((0, 0));
         let mut slot_start = Instant::now();
         let mut pause_begin: Option<Instant> = None;
-        let mut scratch_frame: Vec<u8> = Vec::new();
         let mut prev_buttons = (false, false);
         let mut ripples: Vec<(i32, i32, Instant, [u8; 3])> = Vec::new();
         let mut hud_key: Option<(String, Instant)> = None;
@@ -761,6 +901,7 @@ fn record_loop(
         let mut zoom_cx = width as f32 * 0.5;
         let mut zoom_cy = height as f32 * 0.5;
         let mut zoom_target: Option<(f32, f32, Instant)> = None;
+        let mut write_failed = false;
         while !stop.load(Ordering::Relaxed) {
             if paused.load(Ordering::Relaxed) {
                 if pause_begin.is_none() {
@@ -768,12 +909,16 @@ fn record_loop(
                 }
                 // Drain frames so the queue stays fresh.
                 while frames.try_recv().is_ok() {}
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(40));
                 continue;
             }
             if let Some(t) = pause_begin.take() {
                 *paused_total.lock().unwrap() += t.elapsed();
                 slot_start = Instant::now();
+            }
+            if writer_failed.load(Ordering::Relaxed) {
+                write_failed = true;
+                break;
             }
             // Collect the newest available frame.
             loop {
@@ -804,7 +949,10 @@ fn record_loop(
                 || cfg.click_ripple
                 || cfg.keystroke_hud
                 || cfg.auto_zoom;
-            let write_result = if needs_overlay {
+            let mut out_buf = rx_recycle
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(latest.len()));
+            if needs_overlay {
                 let mut cursor_pos: Option<(i32, i32)> = None;
                 if let Some(e) = enigo.as_mut() {
                     use enigo::Mouse;
@@ -853,7 +1001,7 @@ fn record_loop(
                 if cfg.auto_zoom && cur_zoom > 1.01 {
                     apply_smooth_zoom(
                         &latest,
-                        &mut scratch_frame,
+                        &mut out_buf,
                         width,
                         height,
                         cur_zoom,
@@ -861,8 +1009,8 @@ fn record_loop(
                         zoom_cy,
                     );
                 } else {
-                    scratch_frame.clear();
-                    scratch_frame.extend_from_slice(&latest);
+                    out_buf.clear();
+                    out_buf.extend_from_slice(&latest);
                 }
                 let map_pt = |px: i32, py: i32| -> (i32, i32) {
                     if cfg.auto_zoom && cur_zoom > 1.01 {
@@ -882,7 +1030,7 @@ fn record_loop(
                     && let Some((cx, cy)) = cursor_pos
                 {
                     let (mx, my) = map_pt(cx, cy);
-                    draw_cursor_highlight(&mut scratch_frame, width, height, mx, my);
+                    draw_cursor_highlight(&mut out_buf, width, height, mx, my);
                 }
                 if cfg.click_ripple {
                     let now = Instant::now();
@@ -890,30 +1038,31 @@ fn record_loop(
                     for &(rx, ry, t, col) in &ripples {
                         let p = now.duration_since(t).as_secs_f32() / 0.38;
                         let (mx, my) = map_pt(rx, ry);
-                        draw_click_ripple(&mut scratch_frame, width, height, mx, my, p, col);
+                        draw_click_ripple(&mut out_buf, width, height, mx, my, p, col);
                     }
                 }
                 if cfg.keystroke_hud
                     && let Some((ref label, until)) = hud_key
                 {
                     if Instant::now() < until {
-                        draw_keystroke_hud(&mut scratch_frame, width, height, label);
+                        draw_keystroke_hud(&mut out_buf, width, height, label);
                     } else {
                         hud_key = None;
                     }
                 }
-                stdin.write_all(&scratch_frame)
             } else {
-                stdin.write_all(&latest)
-            };
-            if write_result.is_err() {
-                bail!("FFmpeg đã dừng bất ngờ khi đang ghi video");
+                out_buf.clear();
+                out_buf.extend_from_slice(&latest);
+            }
+            if tx_write.send(out_buf).is_err() {
+                write_failed = true;
+                break;
             }
             stats.lock().unwrap().frames += 1;
             slot_start += frame_duration;
             let now = Instant::now();
             if slot_start > now {
-                std::thread::sleep(slot_start - now);
+                sleep_until_precise(slot_start);
             } else if now - slot_start > frame_duration * 4 {
                 // Fell badly behind; resync instead of bursting duplicate frames.
                 stats.lock().unwrap().dropped +=
@@ -921,17 +1070,23 @@ fn record_loop(
                 slot_start = now;
             }
         }
-        drop(stdin);
-        let out = child
-            .wait_with_output()
-            .context("FFmpeg không kết thúc được")?;
-        if !out.status.success() {
+        drop(tx_write);
+        let _ = writer_thread.join();
+        let status = child.wait().context("FFmpeg không kết thúc được")?;
+        let stderr_text = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if write_failed {
+            let last = stderr_text.lines().last().unwrap_or("");
+            if last.is_empty() {
+                bail!("FFmpeg đã dừng bất ngờ khi đang ghi video");
+            }
+            bail!("FFmpeg đã dừng bất ngờ khi đang ghi video: {last}");
+        }
+        if !status.success() {
             bail!(
                 "FFmpeg ghi video thất bại: {}",
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("")
+                stderr_text.lines().last().unwrap_or("")
             );
         }
         let size = std::fs::metadata(&cfg.output).map(|m| m.len()).unwrap_or(0);
@@ -959,21 +1114,21 @@ fn record_webcam_only_loop(
     if let Some(parent) = cfg.output.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut cmd = Command::new(&ffmpeg);
+    let mut cmd = hidden_command(&ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     #[cfg(target_os = "windows")]
-    cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
+    cmd.args(["-thread_queue_size", "64", "-f", "dshow", "-i", &format!("video={device}")]);
     #[cfg(not(target_os = "windows"))]
-    cmd.args(["-f", "v4l2", "-i", &device]);
+    cmd.args(["-thread_queue_size", "64", "-f", "v4l2", "-i", &device]);
 
     let has_audio = cfg.audio_device.is_some() && cfg.format != VideoFormat::Gif;
     if let Some(aud) = &cfg.audio_device
         && cfg.format != VideoFormat::Gif
     {
         #[cfg(target_os = "windows")]
-        cmd.args(["-f", "dshow", "-i", &format!("audio={aud}")]);
+        cmd.args(["-thread_queue_size", "512", "-f", "dshow", "-i", &format!("audio={aud}")]);
         #[cfg(not(target_os = "windows"))]
-        cmd.args(["-f", "pulse", "-i", aud]);
+        cmd.args(["-thread_queue_size", "512", "-f", "pulse", "-i", aud]);
     }
 
     let flip = if cfg.webcam_mirror { "hflip," } else { "" };
@@ -1009,13 +1164,15 @@ fn record_webcam_only_loop(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let mut child = cmd.spawn().context("Không khởi động được FFmpeg quay Webcam")?;
     let mut stdin = child.stdin.take();
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
     {
         let mut s = stats.lock().unwrap();
         s.width = 1280;
@@ -1035,11 +1192,11 @@ fn record_webcam_only_loop(
         let _ = s.write_all(b"q\n");
         let _ = s.flush();
     }
-    let out = child
-        .wait_with_output()
-        .context("FFmpeg không kết thúc được")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+    let status = child.wait().context("FFmpeg không kết thúc được")?;
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         if !cfg.output.exists() || std::fs::metadata(&cfg.output).map(|m| m.len()).unwrap_or(0) == 0
         {
             bail!("Quay Webcam thất bại: {}", err.lines().last().unwrap_or(""));
@@ -1082,7 +1239,7 @@ impl WebcamPreviewHandle {
             let vf = format!(
                 "{flip}scale={size}:{size}:force_original_aspect_ratio=increase:flags=bilinear,crop={size}:{size}"
             );
-            let mut cmd = Command::new(&ffmpeg);
+            let mut cmd = hidden_command(&ffmpeg);
             cmd.args(["-hide_banner", "-loglevel", "error"]);
             #[cfg(target_os = "windows")]
             cmd.args(["-f", "dshow", "-i", &format!("video={device}")]);
@@ -1101,12 +1258,7 @@ impl WebcamPreviewHandle {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
+            .stderr(Stdio::null());
             let Ok(mut child) = cmd.spawn() else {
                 *error2.lock().unwrap() = Some("Không khởi động được luồng xem trước Webcam".into());
                 return;
@@ -1186,10 +1338,8 @@ pub fn download_ffmpeg(dest_dir: &Path) -> Result<PathBuf> {
              Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue",
             target.display()
         );
-        let mut cmd = Command::new("powershell");
+        let mut cmd = hidden_command("powershell");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
         let out = cmd.output().context("Không chạy được PowerShell để tải FFmpeg")?;
         if !out.status.success() {
             bail!(
@@ -1221,7 +1371,7 @@ pub fn trim_video(
     if end_sec <= start_sec {
         bail!("Thời điểm kết thúc phải lớn hơn thời điểm bắt đầu");
     }
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = hidden_command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
         .arg("-ss")
         .arg(format!("{start_sec:.2}"))
@@ -1231,11 +1381,6 @@ pub fn trim_video(
         .arg(input)
         .args(["-c", "copy", "-avoid_negative_ts", "1"])
         .arg(output);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let out = cmd.output().context("Không chạy được FFmpeg để cắt video")?;
     if !out.status.success() {
         bail!(
@@ -1256,7 +1401,7 @@ pub fn convert_video_to_gif(
     fps: u32,
 ) -> Result<PathBuf> {
     let ffmpeg = find_ffmpeg(ffmpeg_configured).context("Chưa tìm thấy FFmpeg")?;
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = hidden_command(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y"]);
     if let Some(s) = start_sec
         && s > 0.0
@@ -1276,11 +1421,6 @@ pub fn convert_video_to_gif(
         .arg(input)
         .args(["-vf", &filter])
         .arg(output);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     let out = cmd
         .output()
         .context("Không chạy được FFmpeg để xuất GIF")?;
@@ -1330,13 +1470,35 @@ mod tests {
     fn sharp_mp4_uses_high_quality_screen_settings() {
         let args = encoder_args(&config(VideoFormat::Mp4, VideoQuality::Sharp), None);
         assert!(args.windows(2).any(|w| w == ["-crf", "16"]));
-        assert!(args.windows(2).any(|w| w == ["-preset", "slow"]));
-        assert!(args.windows(2).any(|w| w == ["-tune", "animation"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "veryfast"]));
+        assert!(args.windows(2).any(|w| w == ["-tune", "zerolatency"]));
+    }
+
+    #[test]
+    fn mp4_presets_are_realtime_friendly() {
+        let balanced = encoder_args(&config(VideoFormat::Mp4, VideoQuality::Balanced), None);
+        assert!(balanced.windows(2).any(|w| w == ["-preset", "superfast"]));
+        let compact = encoder_args(&config(VideoFormat::Mp4, VideoQuality::Compact), None);
+        assert!(compact.windows(2).any(|w| w == ["-preset", "ultrafast"]));
     }
 
     #[test]
     fn webm_args_have_single_deadline() {
-        let args = encoder_args(&config(VideoFormat::WebM, VideoQuality::Sharp), None);
-        assert_eq!(args.iter().filter(|a| *a == "-deadline").count(), 1);
+        for q in VideoQuality::ALL {
+            let args = encoder_args(&config(VideoFormat::WebM, q), None);
+            assert_eq!(args.iter().filter(|a| *a == "-deadline").count(), 1);
+            assert!(args.windows(2).any(|w| w == ["-deadline", "realtime"]));
+        }
+    }
+
+    #[test]
+    fn apply_smooth_zoom_preserves_size_and_opaque_alpha() {
+        let w = 16u32;
+        let h = 12u32;
+        let src = vec![120u8; (w * h * 4) as usize];
+        let mut dst = Vec::new();
+        apply_smooth_zoom(&src, &mut dst, w, h, 1.5, 8.0, 6.0);
+        assert_eq!(dst.len(), src.len());
+        assert!(dst.chunks_exact(4).all(|px| px[3] == 255 && px[0] == 120));
     }
 }
