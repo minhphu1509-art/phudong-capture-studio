@@ -4,7 +4,7 @@ use crate::annotation::{Annotation, ResizeCorner, Tool, render_annotations};
 use crate::capture::{self, MonitorInfo, WindowInfo};
 use crate::effects::{self, Adjustments};
 use crate::geometry::Rect as CaptureRect;
-use crate::platform::{AppCommand, Platform};
+use crate::platform::{AppCommand, HotkeyBindings, Platform};
 use crate::recorder::{self, RecordConfig, RecorderHandle, WebcamPreviewHandle};
 use crate::settings::{
     FrameStyle, ImageFormat, Settings, VideoFormat, VideoQuality, WebcamPosition,
@@ -92,6 +92,14 @@ struct OverlayState {
     drag_current: Option<Pos2>,
 }
 
+struct PinnedImage {
+    id: u64,
+    img: RgbaImage,
+    texture: TextureHandle,
+    scale: f32,
+    opacity: f32,
+}
+
 pub struct CaptureApp {
     settings: Settings,
     platform: Platform,
@@ -152,8 +160,8 @@ pub struct CaptureApp {
     watermark_on: bool,
     tool_result: String,
     ocr_busy: bool,
-    pinned: Option<(RgbaImage, TextureHandle)>,
-    pin_scale: f32,
+    pins: Vec<PinnedImage>,
+    next_pin_id: u64,
     // History & Video tools
     history: Vec<tools::HistoryItem>,
     history_textures: HashMap<PathBuf, TextureHandle>,
@@ -183,8 +191,9 @@ impl CaptureApp {
             .ok()
             .map(|img| load_texture(&cc.egui_ctx, "app-icon-thumb", &img.to_rgba8()));
         let (tx, rx) = channel();
+        let platform = Platform::new_with_hotkeys(&hotkey_bindings_from_settings(&settings));
         let mut app = Self {
-            platform: Platform::new(),
+            platform,
             page: Page::Capture,
             applied_theme: None,
             monitors: capture::monitors().unwrap_or_default(),
@@ -241,8 +250,8 @@ impl CaptureApp {
             watermark_on: false,
             tool_result: String::new(),
             ocr_busy: false,
-            pinned: None,
-            pin_scale: 1.0,
+            pins: Vec::new(),
+            next_pin_id: 0,
             history: Vec::new(),
             history_textures: HashMap::new(),
             thumbnail_loading: HashSet::new(),
@@ -626,6 +635,7 @@ impl CaptureApp {
                             && let Some(r) = &mut self.recorder
                         {
                             r.toggle_pause();
+                            self.platform.set_recording_state(true, r.is_paused());
                         }
                         if ui
                             .button("Chụp")
@@ -1214,6 +1224,7 @@ impl CaptureApp {
 
     fn stop_recording(&mut self, ctx: &egui::Context) {
         if let Some(rec) = self.recorder.take() {
+            self.platform.set_recording_state(false, false);
             self.stopping_record = true;
             self.set_status("Đang hoàn tất & đóng file video…");
             let tx = self.tx.clone();
@@ -1253,6 +1264,24 @@ impl CaptureApp {
                     self.stop_recording(ctx);
                 } else {
                     self.start_record_source(ctx);
+                }
+            }
+            AppCommand::PauseToggle => {
+                if let Some(r) = &mut self.recorder {
+                    if r.supports_pause() {
+                        r.toggle_pause();
+                        let paused = r.is_paused();
+                        self.platform.set_recording_state(true, paused);
+                        self.set_status(if paused {
+                            "Đã tạm dừng quay video"
+                        } else {
+                            "Đã tiếp tục quay video"
+                        });
+                    } else {
+                        self.set_status(
+                            "Không hỗ trợ tạm dừng khi đang quay kèm âm thanh hoặc webcam",
+                        );
+                    }
                 }
             }
             AppCommand::CompactBar => {
@@ -1396,6 +1425,7 @@ impl CaptureApp {
                             self.last_recorded_video = None;
                             let out_display = handle.output.display().to_string();
                             self.recorder = Some(handle);
+                            self.platform.set_recording_state(true, false);
                             if self.auto_collapse_on_record && !self.compact_bar {
                                 self.enter_compact_bar(ctx);
                             }
@@ -1411,6 +1441,7 @@ impl CaptureApp {
                 }
                 AppEvent::RecordStopped(res) => {
                     self.stopping_record = false;
+                    self.platform.set_recording_state(false, false);
                     self.last_record_stats = recorder::RecordStats::default();
                     match res {
                         Ok(path) => {
@@ -1529,6 +1560,16 @@ impl CaptureApp {
     }
 }
 
+fn hotkey_bindings_from_settings(s: &Settings) -> HotkeyBindings {
+    HotkeyBindings {
+        region: s.hotkey_region.clone(),
+        full: s.hotkey_full.clone(),
+        window: s.hotkey_window.clone(),
+        record: s.hotkey_record.clone(),
+        pause: s.hotkey_pause.clone(),
+    }
+}
+
 fn load_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
     let color = ColorImage::from_rgba_unmultiplied(
         [img.width() as usize, img.height() as usize],
@@ -1618,13 +1659,16 @@ impl CaptureApp {
             .num_columns(2)
             .spacing(Vec2::new(14.0, 14.0))
             .show(ui, |ui| {
+                let hk_region = self.settings.hotkey_region.clone();
+                let hk_full = self.settings.hotkey_full.clone();
+                let hk_window = self.settings.hotkey_window.clone();
                 if self.action_card(
                     ui,
                     &tokens,
                     "01",
                     "Chụp vùng tùy chọn",
                     "Kéo chọn vùng trên màn hình đóng băng kèm kính lúp & mã màu HEX.",
-                    "PrintScreen",
+                    &hk_region,
                 ) {
                     self.start_region(&ctx, OverlayPurpose::Screenshot);
                 }
@@ -1634,7 +1678,7 @@ impl CaptureApp {
                     "02",
                     "Chụp toàn màn hình",
                     "Chụp màn hình đã chọn ở độ phân giải gốc từng pixel.",
-                    "Ctrl+PrintScreen",
+                    &hk_full,
                 ) {
                     self.capture_full(&ctx, false);
                 }
@@ -1645,7 +1689,7 @@ impl CaptureApp {
                     "03",
                     "Cửa sổ / Trình duyệt",
                     "Tự động cắt viền trong suốt của cửa sổ Chrome, Edge, Firefox, App.",
-                    "Alt+PrintScreen",
+                    &hk_window,
                 ) {
                     self.capture_selected_window(&ctx);
                 }
@@ -1951,6 +1995,7 @@ impl CaptureApp {
                         && let Some(r) = &mut self.recorder
                     {
                         r.toggle_pause();
+                        self.platform.set_recording_state(true, r.is_paused());
                     }
                     if ant_danger_button(ui, &tokens, "Dừng & Lưu video", Vec2::new(160.0, 34.0))
                         .clicked()
@@ -2542,6 +2587,12 @@ impl CaptureApp {
             combined.sort_by_key(|i| std::cmp::Reverse(i.modified));
             combined.truncate(120);
             self.history = combined;
+            let valid_paths: HashSet<PathBuf> =
+                self.history.iter().map(|i| i.path.clone()).collect();
+            self.history_textures
+                .retain(|p, _| valid_paths.contains(p));
+            self.thumbnail_loading
+                .retain(|p| valid_paths.contains(p));
             self.history_loaded = true;
         }
         let filtered: Vec<_> = self
@@ -2592,7 +2643,9 @@ impl CaptureApp {
                             let scale = (210.0 / size.x).min(126.0 / size.y).min(1.0);
                             ui.image((texture.id(), size * scale));
                         } else {
-                            if !self.thumbnail_loading.contains(&item.path) {
+                            if !self.thumbnail_loading.contains(&item.path)
+                                && self.thumbnail_loading.len() < 4
+                            {
                                 self.thumbnail_loading.insert(item.path.clone());
                                 let tx = self.tx.clone();
                                 let ctx2 = ctx.clone();
@@ -2628,7 +2681,7 @@ impl CaptureApp {
                             );
                         });
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if !item.is_video && ui.button("Sửa").clicked() {
                                 match image::open(&item.path) {
                                     Ok(img) => {
@@ -2646,6 +2699,24 @@ impl CaptureApp {
                                     Err(e) => self.set_error(format!("Không mở được ảnh: {e}")),
                                 }
                             }
+                            if !item.is_video && ui.button("Sao chép").clicked() {
+                                match image::open(&item.path) {
+                                    Ok(img) => match tools::copy_image_to_clipboard(&img.to_rgba8())
+                                    {
+                                        Ok(()) => {
+                                            self.set_status(format!("Đã sao chép {}", item.name));
+                                        }
+                                        Err(e) => self.set_error(format!("Clipboard lỗi: {e:#}")),
+                                    },
+                                    Err(e) => self.set_error(format!("Không mở được ảnh: {e}")),
+                                }
+                            }
+                            if !item.is_video && ui.button("Ghim").clicked() {
+                                match image::open(&item.path) {
+                                    Ok(img) => self.add_pin(&ctx, img.to_rgba8()),
+                                    Err(e) => self.set_error(format!("Không mở được ảnh: {e}")),
+                                }
+                            }
                             if item.is_video && ui.button("Cắt / GIF").clicked() {
                                 self.trim_target = Some(item.path.clone());
                                 self.trim_start = 0.0;
@@ -2654,14 +2725,20 @@ impl CaptureApp {
                             if ui.button("Mở").clicked() {
                                 let _ = open::that(&item.path);
                             }
+                            if ui.button("Thư mục").clicked() {
+                                tools::reveal_in_explorer(&item.path);
+                            }
                             if ui.button("Xóa").clicked() {
-                                match std::fs::remove_file(&item.path) {
+                                match tools::move_to_trash(&item.path) {
                                     Ok(()) => {
                                         self.history_textures.remove(&item.path);
                                         self.history_loaded = false;
-                                        self.set_status(format!("Đã xóa {}", item.name));
+                                        self.set_status(format!(
+                                            "Đã chuyển vào Thùng rác: {}",
+                                            item.name
+                                        ));
                                     }
-                                    Err(e) => self.set_error(format!("Xóa lỗi: {e}")),
+                                    Err(e) => self.set_error(format!("Xóa lỗi: {e:#}")),
                                 }
                             }
                         });
@@ -2803,12 +2880,54 @@ impl CaptureApp {
             ui.add_space(10.0);
             ant_card(ui, &tokens, |ui| {
                 ui.label(RichText::new("Hệ thống & Phím tắt").size(15.0).strong());
+                ui.add_space(6.0);
+                egui::Grid::new("hotkey-settings")
+                    .num_columns(2)
+                    .spacing(Vec2::new(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label("Chụp vùng tùy chọn:");
+                        ui.text_edit_singleline(&mut self.settings.hotkey_region);
+                        ui.end_row();
+
+                        ui.label("Chụp toàn màn hình:");
+                        ui.text_edit_singleline(&mut self.settings.hotkey_full);
+                        ui.end_row();
+
+                        ui.label("Chụp cửa sổ:");
+                        ui.text_edit_singleline(&mut self.settings.hotkey_window);
+                        ui.end_row();
+
+                        ui.label("Bắt đầu / Dừng quay:");
+                        ui.text_edit_singleline(&mut self.settings.hotkey_record);
+                        ui.end_row();
+
+                        ui.label("Tạm dừng / Tiếp tục quay:");
+                        ui.text_edit_singleline(&mut self.settings.hotkey_pause);
+                        ui.end_row();
+                    });
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("PrintScreen: chụp vùng · Ctrl+PrintScreen: toàn màn hình · Alt+PrintScreen: cửa sổ · Shift+PrintScreen: quay/dừng")
-                        .small()
-                        .color(tokens.text_secondary),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Áp dụng phím tắt").clicked() {
+                        let bindings = hotkey_bindings_from_settings(&self.settings);
+                        self.platform.rebind(&bindings);
+                        match self.settings.save() {
+                            Ok(()) => {
+                                if self.platform.status.is_empty() {
+                                    self.set_status("Đã áp dụng & lưu phím tắt mới");
+                                } else {
+                                    self.set_status(self.platform.status.clone());
+                                }
+                            }
+                            Err(e) => self.set_error(format!("Lưu phím tắt lỗi: {e:#}")),
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Ví dụ: PrintScreen, Ctrl+Shift+A, Alt+F10, F9")
+                            .small()
+                            .color(tokens.text_tertiary),
+                    );
+                });
+                ui.add_space(6.0);
                 let mut autostart = self.settings.autostart;
                 if ui.checkbox(&mut autostart, "Khởi động cùng Windows").changed() {
                     match crate::platform::set_autostart(autostart) {
@@ -3126,10 +3245,20 @@ impl CaptureApp {
                                 .desired_rows(4)
                                 .desired_width(ui.available_width()),
                         );
-                        if ui.button("Sao chép kết quả").clicked() {
-                            let _ = tools::copy_text_to_clipboard(&self.tool_result);
-                            self.set_status("Đã sao chép kết quả");
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Sao chép kết quả").clicked() {
+                                let _ = tools::copy_text_to_clipboard(&self.tool_result);
+                                self.set_status("Đã sao chép kết quả");
+                            }
+                            let trimmed = self.tool_result.trim();
+                            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                                let url = trimmed.lines().next().unwrap_or(trimmed).to_string();
+                                if ui.button("Mở liên kết").clicked() {
+                                    let _ = open::that(&url);
+                                    self.set_status(format!("Đang mở liên kết: {url}"));
+                                }
+                            }
+                        });
                     }
                 }
                 EditorTab::Frame => {
@@ -3329,9 +3458,7 @@ impl CaptureApp {
                         if ui.button("Ghim").clicked()
                             && let Some(img) = self.export_image()
                         {
-                            let texture = load_texture(&ctx, "pinned", &img);
-                            self.pin_scale = 1.0;
-                            self.pinned = Some((img, texture));
+                            self.add_pin(&ctx, img);
                         }
                     });
                 });
@@ -3739,6 +3866,169 @@ impl CaptureApp {
         }
     }
 
+    fn add_pin(&mut self, ctx: &egui::Context, img: RgbaImage) {
+        let id = self.next_pin_id;
+        self.next_pin_id = self.next_pin_id.wrapping_add(1);
+        let texture = load_texture(ctx, &format!("pinned-{id}"), &img);
+        self.pins.push(PinnedImage {
+            id,
+            img,
+            texture,
+            scale: 1.0,
+            opacity: 1.0,
+        });
+        self.set_status(format!(
+            "Đã ghim ảnh #{} (đang ghim {})",
+            id + 1,
+            self.pins.len()
+        ));
+    }
+
+    fn render_pinned_windows(&mut self, ctx: &egui::Context) {
+        let mut to_close: Vec<u64> = Vec::new();
+        let mut to_copy: Vec<RgbaImage> = Vec::new();
+        let mut to_save: Vec<RgbaImage> = Vec::new();
+        let mut to_edit: Option<(u64, RgbaImage)> = None;
+
+        for pin in &mut self.pins {
+            let mut open = true;
+            let mut pin_scale = pin.scale;
+            let mut pin_opacity = pin.opacity;
+            let id = pin.id;
+            let tex_id = pin.texture.id();
+            let img_w = pin.img.width() as f32;
+            let img_h = pin.img.height() as f32;
+
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(("phudong-pin", id)),
+                egui::ViewportBuilder::default()
+                    .with_title(format!("Ảnh ghim #{} — PhuDong Capture", id + 1))
+                    .with_inner_size([
+                        (img_w * pin_scale).clamp(320.0, 1100.0),
+                        (img_h * pin_scale + 38.0).clamp(180.0, 820.0),
+                    ])
+                    .with_always_on_top(),
+                |ui, _class| {
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.5 {
+                        pin_scale = (pin_scale * if scroll_y > 0.0 { 1.1 } else { 0.9 })
+                            .clamp(0.25, 4.0);
+                    }
+                    egui::Panel::top(format!("pin-bar-{id}")).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("-").clicked() {
+                                pin_scale = (pin_scale - 0.15).clamp(0.25, 4.0);
+                            }
+                            if ui
+                                .button(format!("{}%", (pin_scale * 100.0).round() as i32))
+                                .clicked()
+                            {
+                                pin_scale = 1.0;
+                            }
+                            if ui.button("+").clicked() {
+                                pin_scale = (pin_scale + 0.15).clamp(0.25, 4.0);
+                            }
+                            ui.separator();
+                            ui.label("Độ mờ:");
+                            ui.add(
+                                egui::Slider::new(&mut pin_opacity, 0.3..=1.0)
+                                    .show_value(false),
+                            )
+                            .on_hover_text(format!("{}%", (pin_opacity * 100.0).round() as i32));
+                            ui.separator();
+                            if ui.button("Sửa").clicked() {
+                                to_edit = Some((id, pin.img.clone()));
+                            }
+                            if ui.button("Sao chép").clicked() {
+                                to_copy.push(pin.img.clone());
+                            }
+                            if ui.button("Lưu").clicked() {
+                                to_save.push(pin.img.clone());
+                            }
+                            if ui.button("Đóng").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::both()
+                                .id_salt(format!("pin-scroll-{id}"))
+                                .show(ui, |ui| {
+                                    let size = Vec2::new(img_w * pin_scale, img_h * pin_scale);
+                                    let tint = Color32::from_white_alpha(
+                                        (pin_opacity * 255.0).round() as u8,
+                                    );
+                                    ui.add(egui::Image::new((tex_id, size)).tint(tint));
+                                });
+                            if ui.input(|i| i.viewport().close_requested()) {
+                                open = false;
+                            }
+                        });
+                },
+            );
+
+            pin.scale = pin_scale;
+            pin.opacity = pin_opacity;
+            if !open {
+                to_close.push(id);
+            }
+        }
+
+        if !to_close.is_empty() {
+            self.pins.retain(|p| !to_close.contains(&p.id));
+        }
+        for img in to_copy {
+            match tools::copy_image_to_clipboard(&img) {
+                Ok(()) => self.set_status("Đã sao chép ảnh ghim vào clipboard"),
+                Err(e) => self.set_error(format!("Clipboard lỗi: {e:#}")),
+            }
+        }
+        for img in to_save {
+            let path = self
+                .settings
+                .output_path("pin", self.settings.image_format.extension());
+            match tools::save_image(
+                &img,
+                &path,
+                self.settings.image_format,
+                self.settings.jpeg_quality,
+            ) {
+                Ok(()) => {
+                    self.history_loaded = false;
+                    self.set_status(format!("Đã lưu ảnh ghim: {}", path.display()));
+                }
+                Err(e) => self.set_error(format!("Lưu ảnh ghim lỗi: {e:#}")),
+            }
+        }
+        if let Some((id, img)) = to_edit {
+            self.current_image = Some(img);
+            self.current_source = format!("Ảnh ghim #{}", id + 1);
+            self.annotations.clear();
+            self.redo_annotations.clear();
+            self.image_undo.clear();
+            self.adjustments = Adjustments::default();
+            self.step_counter = 1;
+            self.selected_ann = None;
+            self.drag_ann_last = None;
+            self.resize_ann_corner = None;
+            self.annotations_dirty = true;
+            self.adjustments_dirty = true;
+            self.cached_annotated = None;
+            self.cached_adjusted = None;
+            self.preview_dirty = true;
+            self.preview_zoom = None;
+            self.page = Page::Editor;
+            if self.compact_bar {
+                self.exit_compact_bar(ctx);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.set_status(format!("Đã mở ảnh ghim #{} vào trình sửa", id + 1));
+        }
+    }
+
     fn overlay_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let screen = ui.max_rect();
@@ -4127,97 +4417,12 @@ impl eframe::App for CaptureApp {
                 .show(ui, |ui| self.overlay_ui(ui));
             return;
         }
+        self.render_pinned_windows(&ctx);
         if self.compact_bar {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.compact_bar_ui(ui));
             return;
-        }
-        if let Some((img, texture)) = self.pinned.clone() {
-            let mut open = true;
-            let mut copy_clicked = false;
-            let mut save_clicked = false;
-            let mut pin_scale = self.pin_scale;
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("phudong-pin"),
-                egui::ViewportBuilder::default()
-                    .with_title("Ảnh ghim — PhuDong Capture")
-                    .with_inner_size([
-                        (img.width() as f32 * pin_scale).clamp(240.0, 1100.0),
-                        (img.height() as f32 * pin_scale + 36.0).clamp(180.0, 820.0),
-                    ])
-                    .with_always_on_top(),
-                |ui, _class| {
-                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                    if scroll_y.abs() > 0.5 {
-                        pin_scale = (pin_scale * if scroll_y > 0.0 { 1.1 } else { 0.9 }).clamp(0.25, 4.0);
-                    }
-                    egui::Panel::top("pin-bar").show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("-").clicked() {
-                                pin_scale = (pin_scale - 0.15).clamp(0.25, 4.0);
-                            }
-                            if ui.button(format!("{}%", (pin_scale * 100.0).round() as i32)).clicked() {
-                                pin_scale = 1.0;
-                            }
-                            if ui.button("+").clicked() {
-                                pin_scale = (pin_scale + 0.15).clamp(0.25, 4.0);
-                            }
-                            ui.separator();
-                            if ui.button("Sao chép").clicked() {
-                                copy_clicked = true;
-                            }
-                            if ui.button("Lưu").clicked() {
-                                save_clicked = true;
-                            }
-                            if ui.button("Đóng").clicked() {
-                                open = false;
-                            }
-                        });
-                    });
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::both().show(ui, |ui| {
-                                let size = Vec2::new(
-                                    img.width() as f32 * pin_scale,
-                                    img.height() as f32 * pin_scale,
-                                );
-                                ui.image((texture.id(), size));
-                            });
-                            if ui.input(|i| i.viewport().close_requested()) {
-                                open = false;
-                            }
-                        });
-                },
-            );
-            self.pin_scale = pin_scale;
-            if copy_clicked {
-                match tools::copy_image_to_clipboard(&img) {
-                    Ok(()) => self.set_status("Đã sao chép ảnh ghim vào clipboard"),
-                    Err(e) => self.set_error(format!("Clipboard lỗi: {e:#}")),
-                }
-            }
-            if save_clicked {
-                let path = self
-                    .settings
-                    .output_path("pin", self.settings.image_format.extension());
-                match tools::save_image(
-                    &img,
-                    &path,
-                    self.settings.image_format,
-                    self.settings.jpeg_quality,
-                ) {
-                    Ok(()) => {
-                        self.history_loaded = false;
-                        self.set_status(format!("Đã lưu ảnh ghim: {}", path.display()));
-                    }
-                    Err(e) => self.set_error(format!("Lưu ảnh ghim lỗi: {e:#}")),
-                }
-            }
-            if !open {
-                self.pinned = None;
-            }
         }
         if self.webcam_bubble_float
             && let Some(tex) = self.webcam_preview_tex.clone()
@@ -4430,9 +4635,14 @@ impl eframe::App for CaptureApp {
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(
-                                    "PrintScreen — Vùng\nCtrl+PrtSc — Toàn màn\nAlt+PrtSc — Cửa sổ\nShift+PrtSc — Quay/Dừng",
-                                )
+                                RichText::new(format!(
+                                    "{} — Vùng\n{} — Toàn màn\n{} — Cửa sổ\n{} — Quay/Dừng\n{} — Tạm dừng",
+                                    self.settings.hotkey_region,
+                                    self.settings.hotkey_full,
+                                    self.settings.hotkey_window,
+                                    self.settings.hotkey_record,
+                                    self.settings.hotkey_pause,
+                                ))
                                 .size(11.5)
                                 .color(tokens.text_tertiary),
                             );

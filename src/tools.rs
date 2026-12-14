@@ -84,14 +84,117 @@ pub fn decode_qr(img: &RgbaImage) -> Vec<String> {
         .collect()
 }
 
-/// OCR via Tesseract when installed (vie+eng preferred). On Windows the
-/// installer can bundle Tesseract; without it we report clearly instead of
-/// pretending OCR ran.
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg(target_os = "windows")]
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+#[cfg(target_os = "windows")]
+fn normalize_windows_path(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let s = abs.to_string_lossy().replace('/', "\\");
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn ocr_windows_winrt(png_path: &Path) -> Result<String> {
+    use std::os::windows::process::CommandExt;
+
+    let path_str = normalize_windows_path(png_path);
+    let quoted_path = ps_single_quote(&path_str);
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+function Await($WinRtTask, $ResultType) {{
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}}
+[Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+$p = {quoted_path}
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+try {{
+    $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+    if ($null -eq $engine) {{
+        $langs = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+        if ($langs -and $langs.Count -gt 0) {{
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($langs[0])
+        }}
+    }}
+    if ($null -eq $engine) {{
+        throw 'Windows OCR engine unavailable for current user languages'
+    }}
+    $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+    if ($result.Lines -and $result.Lines.Count -gt 0) {{
+        ($result.Lines | ForEach-Object {{ $_.Text }}) -join "`n"
+    }} else {{
+        $result.Text
+    }}
+}} finally {{
+    $stream.Dispose()
+}}
+"#
+    );
+
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Không khởi chạy được PowerShell cho Windows OCR")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("Windows OCR thất bại: {detail}");
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_string())
+}
+
+/// OCR via Tesseract when installed (vie+eng preferred). On Windows, if
+/// Tesseract is not installed, falls back automatically to built-in Windows
+/// 10/11 WinRT OCR (`Windows.Media.Ocr.OcrEngine`) without flashing a console.
 pub fn ocr_image(img: &RgbaImage) -> Result<String> {
     let mut tmp = std::env::temp_dir();
     tmp.push(format!("phudong-ocr-{}.png", std::process::id()));
-    // Tesseract is markedly more accurate on small UI text when the capture
-    // is enlarged with a high-quality filter before recognition.
+    // Tesseract and Windows OCR are markedly more accurate on small UI text
+    // when the capture is enlarged with a high-quality filter before recognition.
     let prepared = if img.width() < 1800 || img.height() < 900 {
         imageops::resize(
             img,
@@ -104,31 +207,109 @@ pub fn ocr_image(img: &RgbaImage) -> Result<String> {
     };
     prepared.save(&tmp)?;
     let run = |langs: &str| {
-        std::process::Command::new("tesseract")
-            .arg(&tmp)
+        let mut cmd = std::process::Command::new("tesseract");
+        cmd.arg(&tmp)
             .arg("stdout")
-            .args(["-l", langs, "--psm", "6"])
-            .output()
-    };
-    let output = match run("vie+eng") {
-        Ok(o) if o.status.success() => o,
-        Ok(_) => run("eng").context("OCR thất bại")?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let _ = std::fs::remove_file(&tmp);
-            bail!(
-                "Chưa cài Tesseract OCR. Hãy cài Tesseract (kèm ngôn ngữ vie) hoặc đặt tesseract.exe vào PATH để dùng OCR ngoại tuyến."
-            );
+            .args(["-l", langs, "--psm", "6"]);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        Err(e) => return Err(e.into()),
+        cmd.output()
+    };
+    let result = match run("vie+eng") {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+        Ok(_) => match run("eng") {
+            Ok(o) if o.status.success() => {
+                Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+            }
+            Ok(o) => Err(anyhow::anyhow!(
+                "OCR thất bại: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(e) => Err(anyhow::Error::new(e).context("OCR thất bại")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(target_os = "windows")]
+            {
+                ocr_windows_winrt(&tmp).map_err(|win_err| {
+                    anyhow::anyhow!(
+                        "Không tìm thấy Tesseract OCR và Windows OCR tích hợp cũng thất bại ({win_err}). Hãy cài Tesseract (kèm ngôn ngữ vie) hoặc bật gói ngôn ngữ OCR trong Windows Settings."
+                    )
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err(anyhow::anyhow!(
+                    "Chưa cài Tesseract OCR. Hãy cài Tesseract (kèm ngôn ngữ vie) hoặc đặt tesseract.exe vào PATH để dùng OCR ngoại tuyến."
+                ))
+            }
+        }
+        Err(e) => Err(e.into()),
     };
     let _ = std::fs::remove_file(&tmp);
-    if !output.status.success() {
-        bail!(
-            "OCR thất bại: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+    result
+}
+
+/// Safely delete a file by moving it to the Windows Recycle Bin on Windows,
+/// falling back to `std::fs::remove_file` on non-Windows platforms.
+pub fn move_to_trash(path: &Path) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let path_str = normalize_windows_path(path);
+        let quoted_path = ps_single_quote(&path_str);
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName Microsoft.VisualBasic; \
+             $p = {quoted_path}; \
+             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin')"
         );
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                &script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("Không thể chuyển tệp vào Thùng rác")?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            bail!("Không thể chuyển tệp vào Thùng rác: {stderr}");
+        }
+        Ok(())
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::fs::remove_file(path).context("Không xóa được tệp")
+    }
+}
+
+/// Reveal a file in the system file manager (selecting it in Windows Explorer
+/// on Windows, or opening its parent directory on other platforms).
+pub fn reveal_in_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+
+        let path_str = normalize_windows_path(path);
+        let _ = std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path_str.replace('"', "")))
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = open::that(target);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -232,5 +413,41 @@ mod tests {
         let img = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
         let flat = flatten_on_white(&img);
         assert_eq!(flat.get_pixel(0, 0), &Rgba([255, 255, 255, 255]));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ps_single_quote_escapes_single_quotes() {
+        assert_eq!(
+            ps_single_quote(r"C:\Users\O'Brien\shot's.png"),
+            r"'C:\Users\O''Brien\shot''s.png'"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn move_to_trash_deletes_temp_file_with_quote() {
+        let path = std::env::temp_dir().join(format!(
+            "phudong-trash-test-{}-it's.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"trash-test").unwrap();
+        assert!(path.exists());
+        move_to_trash(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn winrt_ocr_runs_without_error_on_blank_png() {
+        let img = RgbaImage::from_pixel(120, 40, Rgba([255, 255, 255, 255]));
+        let path = std::env::temp_dir().join(format!(
+            "phudong-winrt-ocr-test-{}.png",
+            std::process::id()
+        ));
+        img.save(&path).unwrap();
+        let res = ocr_windows_winrt(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_ok(), "WinRT OCR failed: {:?}", res.err());
     }
 }

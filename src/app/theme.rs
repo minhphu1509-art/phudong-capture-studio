@@ -30,6 +30,12 @@ pub struct AntTokens {
 impl AntTokens {
     pub fn from_settings(dark: bool, accent: [u8; 3]) -> Self {
         let primary = Color32::from_rgb(accent[0], accent[1], accent[2]);
+        let luma = 0.299 * accent[0] as f32 + 0.587 * accent[1] as f32 + 0.114 * accent[2] as f32;
+        let text_on_primary = if luma > 170.0 {
+            Color32::from_rgb(20, 24, 32)
+        } else {
+            Color32::WHITE
+        };
         if dark {
             Self {
                 dark: true,
@@ -50,8 +56,8 @@ impl AntTokens {
                 border_secondary: Color32::from_rgb(42, 46, 56),
                 text_primary: Color32::from_rgba_unmultiplied(255, 255, 255, 224),
                 text_secondary: Color32::from_rgba_unmultiplied(255, 255, 255, 165),
-                text_tertiary: Color32::from_rgba_unmultiplied(255, 255, 255, 115),
-                text_on_primary: Color32::WHITE,
+                text_tertiary: Color32::from_rgba_unmultiplied(255, 255, 255, 145),
+                text_on_primary,
             }
         } else {
             Self {
@@ -77,8 +83,8 @@ impl AntTokens {
                 border_secondary: Color32::from_rgb(236, 239, 244),
                 text_primary: Color32::from_rgba_unmultiplied(0, 0, 0, 224),
                 text_secondary: Color32::from_rgba_unmultiplied(0, 0, 0, 165),
-                text_tertiary: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
-                text_on_primary: Color32::WHITE,
+                text_tertiary: Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                text_on_primary,
             }
         }
     }
@@ -212,16 +218,15 @@ pub fn ant_primary_button(
 
 pub fn ant_danger_button(
     ui: &mut egui::Ui,
-    _tokens: &AntTokens,
+    tokens: &AntTokens,
     label: impl Into<String>,
     min_size: Vec2,
 ) -> egui::Response {
-    let red = Color32::from_rgb(255, 77, 79);
     let text = RichText::new(label.into()).color(Color32::WHITE).strong();
     ui.add(
         egui::Button::new(text)
-            .fill(red)
-            .stroke(Stroke::new(1.0, red))
+            .fill(tokens.error)
+            .stroke(Stroke::new(1.0, tokens.error))
             .corner_radius(CornerRadius::same(6))
             .min_size(min_size),
     )
@@ -257,12 +262,38 @@ pub fn ant_segmented_tab(
 }
 
 pub fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, dark: bool) {
-    let bg = if dark {
-        Color32::from_rgb(28, 31, 38)
+    let (c_a, c_b) = if dark {
+        (Color32::from_rgb(28, 31, 38), Color32::from_rgb(38, 42, 52))
     } else {
-        Color32::from_rgb(238, 240, 244)
+        (
+            Color32::from_rgb(238, 240, 244),
+            Color32::from_rgb(220, 224, 232),
+        )
     };
-    painter.rect_filled(rect, CornerRadius::ZERO, bg);
+    painter.rect_filled(rect, CornerRadius::ZERO, c_a);
+    let visible = rect.intersect(painter.clip_rect());
+    if visible.is_positive() {
+        let tile = 10.0;
+        let col_start = ((visible.min.x - rect.min.x) / tile).floor().max(0.0) as usize;
+        let col_end = ((visible.max.x - rect.min.x) / tile).ceil().max(0.0) as usize;
+        let row_start = ((visible.min.y - rect.min.y) / tile).floor().max(0.0) as usize;
+        let row_end = ((visible.max.y - rect.min.y) / tile).ceil().max(0.0) as usize;
+        for row in row_start..row_end {
+            let y0 = rect.min.y + row as f32 * tile;
+            let y1 = (y0 + tile).min(rect.max.y);
+            for col in col_start..col_end {
+                if (row + col) % 2 == 1 {
+                    let x0 = rect.min.x + col as f32 * tile;
+                    let x1 = (x0 + tile).min(rect.max.x);
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
+                        CornerRadius::ZERO,
+                        c_b,
+                    );
+                }
+            }
+        }
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,

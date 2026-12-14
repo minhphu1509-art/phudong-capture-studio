@@ -142,6 +142,26 @@ fn default_video_output_dir() -> PathBuf {
         .unwrap_or_else(default_output_dir)
 }
 
+fn default_hotkey_region() -> String {
+    "PrintScreen".into()
+}
+
+fn default_hotkey_full() -> String {
+    "Ctrl+PrintScreen".into()
+}
+
+fn default_hotkey_window() -> String {
+    "Alt+PrintScreen".into()
+}
+
+fn default_hotkey_record() -> String {
+    "Shift+PrintScreen".into()
+}
+
+fn default_hotkey_pause() -> String {
+    "Ctrl+Shift+P".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -193,6 +213,16 @@ pub struct Settings {
     pub autostart: bool,
     pub minimize_to_tray: bool,
     pub last_region: Option<[u32; 4]>,
+    #[serde(default = "default_hotkey_region")]
+    pub hotkey_region: String,
+    #[serde(default = "default_hotkey_full")]
+    pub hotkey_full: String,
+    #[serde(default = "default_hotkey_window")]
+    pub hotkey_window: String,
+    #[serde(default = "default_hotkey_record")]
+    pub hotkey_record: String,
+    #[serde(default = "default_hotkey_pause")]
+    pub hotkey_pause: String,
 }
 
 impl Default for Settings {
@@ -246,6 +276,11 @@ impl Default for Settings {
             autostart: false,
             minimize_to_tray: true,
             last_region: None,
+            hotkey_region: default_hotkey_region(),
+            hotkey_full: default_hotkey_full(),
+            hotkey_window: default_hotkey_window(),
+            hotkey_record: default_hotkey_record(),
+            hotkey_pause: default_hotkey_pause(),
         }
     }
 }
@@ -375,5 +410,15 @@ mod tests {
         s2.video_output_dir = PathBuf::new();
         let vp2 = s2.video_output_path("video", "mp4");
         assert_eq!(vp2.parent(), Some(s2.output_dir.as_path()));
+    }
+
+    #[test]
+    fn hotkey_defaults_deserialize_from_legacy_json() {
+        let s: Settings = serde_json::from_str(r#"{"dark_mode":true}"#).unwrap();
+        assert_eq!(s.hotkey_region, "PrintScreen");
+        assert_eq!(s.hotkey_full, "Ctrl+PrintScreen");
+        assert_eq!(s.hotkey_window, "Alt+PrintScreen");
+        assert_eq!(s.hotkey_record, "Shift+PrintScreen");
+        assert_eq!(s.hotkey_pause, "Ctrl+Shift+P");
     }
 }

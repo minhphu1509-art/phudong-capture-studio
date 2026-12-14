@@ -7,9 +7,31 @@ pub enum AppCommand {
     RecordFull,
     RecordRegion,
     RecordToggle,
+    PauseToggle,
     CompactBar,
     Show,
     Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBindings {
+    pub region: String,
+    pub full: String,
+    pub window: String,
+    pub record: String,
+    pub pause: String,
+}
+
+impl Default for HotkeyBindings {
+    fn default() -> Self {
+        Self {
+            region: "PrintScreen".into(),
+            full: "Ctrl+PrintScreen".into(),
+            window: "Alt+PrintScreen".into(),
+            record: "Shift+PrintScreen".into(),
+            pause: "Ctrl+Shift+P".into(),
+        }
+    }
 }
 
 pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
@@ -90,7 +112,7 @@ pub fn exclude_window_from_capture(_hwnd: isize) {}
 
 #[cfg(target_os = "windows")]
 mod inner {
-    use super::AppCommand;
+    use super::{AppCommand, HotkeyBindings};
     use global_hotkey::{
         GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
         hotkey::{Code, HotKey, Modifiers},
@@ -100,61 +122,186 @@ mod inner {
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
+    pub fn parse_hotkey(spec: &str) -> Option<HotKey> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut mods = Modifiers::empty();
+        let mut key: Option<Code> = None;
+
+        for raw in trimmed.split('+') {
+            let token = raw.trim();
+            if token.is_empty() {
+                return None;
+            }
+            match token.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mods |= Modifiers::CONTROL,
+                "alt" => mods |= Modifiers::ALT,
+                "shift" => mods |= Modifiers::SHIFT,
+                "win" | "super" | "meta" => mods |= Modifiers::META,
+                other => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    let code = match other {
+                        "printscreen" | "prtsc" => Code::PrintScreen,
+                        "f1" => Code::F1,
+                        "f2" => Code::F2,
+                        "f3" => Code::F3,
+                        "f4" => Code::F4,
+                        "f5" => Code::F5,
+                        "f6" => Code::F6,
+                        "f7" => Code::F7,
+                        "f8" => Code::F8,
+                        "f9" => Code::F9,
+                        "f10" => Code::F10,
+                        "f11" => Code::F11,
+                        "f12" => Code::F12,
+                        "a" => Code::KeyA,
+                        "b" => Code::KeyB,
+                        "c" => Code::KeyC,
+                        "d" => Code::KeyD,
+                        "e" => Code::KeyE,
+                        "f" => Code::KeyF,
+                        "g" => Code::KeyG,
+                        "h" => Code::KeyH,
+                        "i" => Code::KeyI,
+                        "j" => Code::KeyJ,
+                        "k" => Code::KeyK,
+                        "l" => Code::KeyL,
+                        "m" => Code::KeyM,
+                        "n" => Code::KeyN,
+                        "o" => Code::KeyO,
+                        "p" => Code::KeyP,
+                        "q" => Code::KeyQ,
+                        "r" => Code::KeyR,
+                        "s" => Code::KeyS,
+                        "t" => Code::KeyT,
+                        "u" => Code::KeyU,
+                        "v" => Code::KeyV,
+                        "w" => Code::KeyW,
+                        "x" => Code::KeyX,
+                        "y" => Code::KeyY,
+                        "z" => Code::KeyZ,
+                        "0" => Code::Digit0,
+                        "1" => Code::Digit1,
+                        "2" => Code::Digit2,
+                        "3" => Code::Digit3,
+                        "4" => Code::Digit4,
+                        "5" => Code::Digit5,
+                        "6" => Code::Digit6,
+                        "7" => Code::Digit7,
+                        "8" => Code::Digit8,
+                        "9" => Code::Digit9,
+                        "space" => Code::Space,
+                        "insert" => Code::Insert,
+                        "delete" => Code::Delete,
+                        "home" => Code::Home,
+                        "end" => Code::End,
+                        "pause" => Code::Pause,
+                        _ => return None,
+                    };
+                    key = Some(code);
+                }
+            }
+        }
+
+        let code = key?;
+        let modifiers = if mods.is_empty() { None } else { Some(mods) };
+        Some(HotKey::new(modifiers, code))
+    }
+
     pub struct Platform {
-        _hotkeys: Option<GlobalHotKeyManager>,
-        _tray: Option<TrayIcon>,
-        hotkey_ids: Vec<(u32, AppCommand)>,
+        hotkeys: Option<GlobalHotKeyManager>,
+        tray: Option<TrayIcon>,
+        registered: Vec<(HotKey, AppCommand)>,
+        manager_error: Option<String>,
+        tray_error: Option<String>,
         pub status: String,
     }
 
     impl Platform {
         pub fn new() -> Self {
-            let mut status = Vec::new();
-            let mut hotkey_ids = Vec::new();
+            Self::new_with_hotkeys(&HotkeyBindings::default())
+        }
+
+        pub fn new_with_hotkeys(bindings: &HotkeyBindings) -> Self {
+            let mut manager_error = None;
             let manager = match GlobalHotKeyManager::new() {
-                Ok(manager) => {
-                    let bindings = [
-                        (
-                            HotKey::new(None, Code::PrintScreen),
-                            AppCommand::Region,
-                            "PrintScreen",
-                        ),
-                        (
-                            HotKey::new(Some(Modifiers::CONTROL), Code::PrintScreen),
-                            AppCommand::FullScreen,
-                            "Ctrl+PrintScreen",
-                        ),
-                        (
-                            HotKey::new(Some(Modifiers::ALT), Code::PrintScreen),
-                            AppCommand::Window,
-                            "Alt+PrintScreen",
-                        ),
-                        (
-                            HotKey::new(Some(Modifiers::SHIFT), Code::PrintScreen),
-                            AppCommand::RecordToggle,
-                            "Shift+PrintScreen",
-                        ),
-                    ];
-                    for (hotkey, command, label) in bindings {
-                        match manager.register(hotkey) {
-                            Ok(()) => hotkey_ids.push((hotkey.id(), command)),
-                            Err(e) => status
-                                .push(format!("Phím tắt {label} đang bị ứng dụng khác dùng ({e})")),
-                        }
-                    }
-                    Some(manager)
-                }
+                Ok(manager) => Some(manager),
                 Err(e) => {
-                    status.push(format!("Không đăng ký được phím tắt toàn cục: {e}"));
+                    manager_error = Some(format!("Không đăng ký được phím tắt toàn cục: {e}"));
                     None
                 }
             };
-            let tray = build_tray().map_err(|e| status.push(e)).ok();
-            Self {
-                _hotkeys: manager,
-                _tray: tray,
-                hotkey_ids,
-                status: status.join(" · "),
+            let mut tray_error = None;
+            let tray = match build_tray() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    tray_error = Some(e);
+                    None
+                }
+            };
+            let mut platform = Self {
+                hotkeys: manager,
+                tray,
+                registered: Vec::new(),
+                manager_error,
+                tray_error,
+                status: String::new(),
+            };
+            platform.rebind(bindings);
+            platform
+        }
+
+        pub fn rebind(&mut self, bindings: &HotkeyBindings) {
+            let mut status = Vec::new();
+            if let Some(ref manager) = self.hotkeys {
+                for (hk, _) in self.registered.drain(..) {
+                    let _ = manager.unregister(hk);
+                }
+                let specs = [
+                    (&bindings.region, AppCommand::Region),
+                    (&bindings.full, AppCommand::FullScreen),
+                    (&bindings.window, AppCommand::Window),
+                    (&bindings.record, AppCommand::RecordToggle),
+                    (&bindings.pause, AppCommand::PauseToggle),
+                ];
+                for (spec, command) in specs {
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match parse_hotkey(trimmed) {
+                        Some(hotkey) => match manager.register(hotkey) {
+                            Ok(()) => self.registered.push((hotkey, command)),
+                            Err(e) => status.push(format!(
+                                "Phím tắt {trimmed} đang bị ứng dụng khác dùng ({e})"
+                            )),
+                        },
+                        None => status.push(format!("Phím tắt không hợp lệ: {trimmed}")),
+                    }
+                }
+            } else if let Some(ref err) = self.manager_error {
+                status.push(err.clone());
+            }
+            if let Some(ref err) = self.tray_error {
+                status.push(err.clone());
+            }
+            self.status = status.join(" · ");
+        }
+
+        pub fn set_recording_state(&self, recording: bool, paused: bool) {
+            if let Some(ref tray) = self.tray {
+                let tooltip = if recording && paused {
+                    "PhuDong Capture Studio — TẠM DỪNG"
+                } else if recording {
+                    "PhuDong Capture Studio — ĐANG QUAY"
+                } else {
+                    "PhuDong Capture Studio"
+                };
+                let _ = tray.set_tooltip(Some(tooltip));
             }
         }
 
@@ -162,7 +309,8 @@ mod inner {
             let mut out = Vec::new();
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.state == HotKeyState::Pressed
-                    && let Some((_, cmd)) = self.hotkey_ids.iter().find(|(id, _)| *id == event.id)
+                    && let Some((_, cmd)) =
+                        self.registered.iter().find(|(hk, _)| hk.id() == event.id)
                 {
                     out.push(*cmd);
                 }
@@ -248,16 +396,21 @@ mod inner {
 
 #[cfg(not(target_os = "windows"))]
 mod inner {
-    use super::AppCommand;
+    use super::{AppCommand, HotkeyBindings};
     pub struct Platform {
         pub status: String,
     }
     impl Platform {
         pub fn new() -> Self {
+            Self::new_with_hotkeys(&HotkeyBindings::default())
+        }
+        pub fn new_with_hotkeys(_bindings: &HotkeyBindings) -> Self {
             Self {
                 status: "Phím tắt toàn cục và khay hệ thống được bật trên Windows.".into(),
             }
         }
+        pub fn rebind(&mut self, _bindings: &HotkeyBindings) {}
+        pub fn set_recording_state(&self, _recording: bool, _paused: bool) {}
         pub fn poll(&self) -> Vec<AppCommand> {
             Vec::new()
         }
@@ -271,3 +424,67 @@ mod inner {
 }
 
 pub use inner::Platform;
+#[cfg(target_os = "windows")]
+pub use inner::parse_hotkey;
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::parse_hotkey;
+    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+    #[test]
+    fn parses_modifiers_and_keys() {
+        assert_eq!(
+            parse_hotkey("PrintScreen"),
+            Some(HotKey::new(None, Code::PrintScreen))
+        );
+        assert_eq!(
+            parse_hotkey("PrtSc"),
+            Some(HotKey::new(None, Code::PrintScreen))
+        );
+        assert_eq!(
+            parse_hotkey("Ctrl+PrintScreen"),
+            Some(HotKey::new(Some(Modifiers::CONTROL), Code::PrintScreen))
+        );
+        assert_eq!(
+            parse_hotkey("Control+Shift+P"),
+            Some(HotKey::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyP
+            ))
+        );
+        assert_eq!(
+            parse_hotkey("Alt + F9"),
+            Some(HotKey::new(Some(Modifiers::ALT), Code::F9))
+        );
+        assert_eq!(
+            parse_hotkey("Win+Super+0"),
+            Some(HotKey::new(Some(Modifiers::META), Code::Digit0))
+        );
+        assert_eq!(
+            parse_hotkey("Shift+Space"),
+            Some(HotKey::new(Some(Modifiers::SHIFT), Code::Space))
+        );
+        assert_eq!(
+            parse_hotkey("Insert"),
+            Some(HotKey::new(None, Code::Insert))
+        );
+        assert_eq!(
+            parse_hotkey("Delete"),
+            Some(HotKey::new(None, Code::Delete))
+        );
+        assert_eq!(parse_hotkey("Home"), Some(HotKey::new(None, Code::Home)));
+        assert_eq!(parse_hotkey("End"), Some(HotKey::new(None, Code::End)));
+        assert_eq!(parse_hotkey("Pause"), Some(HotKey::new(None, Code::Pause)));
+    }
+
+    #[test]
+    fn rejects_invalid_hotkeys() {
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("   "), None);
+        assert_eq!(parse_hotkey("Ctrl+Shift"), None);
+        assert_eq!(parse_hotkey("Ctrl+A+B"), None);
+        assert_eq!(parse_hotkey("Ctrl+"), None);
+        assert_eq!(parse_hotkey("Ctrl+UnknownKey"), None);
+    }
+}
