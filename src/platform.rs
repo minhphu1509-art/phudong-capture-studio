@@ -97,40 +97,452 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
-#[cfg(target_os = "windows")]
-pub fn exclude_window_from_capture(hwnd: isize) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    };
-    unsafe {
-        let _ = SetWindowDisplayAffinity(HWND(hwnd as *mut _), WDA_EXCLUDEFROMCAPTURE);
-    }
+/// Decodes incoming Win32 UTF-16 (`WM_CHAR` / `WM_IME_CHAR`) and UTF-32 (`WM_UNICHAR`)
+/// code units into printable Unicode characters, handling surrogate pairs and filtering
+/// control / private-use characters.
+#[derive(Default)]
+struct UnicodeInputBuffer {
+    pending_high_surrogate: Option<u16>,
+    text: String,
 }
-#[cfg(not(target_os = "windows"))]
-pub fn exclude_window_from_capture(_hwnd: isize) {}
 
-#[cfg(target_os = "windows")]
-pub fn exclude_window_by_title(title: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-    };
-    use windows::core::PCWSTR;
-    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr()))
-            && !hwnd.0.is_null()
+impl UnicodeInputBuffer {
+    fn is_printable(ch: char) -> bool {
+        let in_pua = ('\u{e000}'..='\u{f8ff}').contains(&ch)
+            || ('\u{f0000}'..='\u{ffffd}').contains(&ch)
+            || ('\u{100000}'..='\u{10fffd}').contains(&ch);
+        !in_pua && !ch.is_control()
+    }
+
+    fn push_utf16(&mut self, unit: u16) -> bool {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high_surrogate = Some(unit);
+            return false;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            if let Some(high) = self.pending_high_surrogate.take() {
+                let cp = 0x10000 + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                if let Some(ch) = char::from_u32(cp)
+                    && Self::is_printable(ch)
+                {
+                    self.text.push(ch);
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.pending_high_surrogate = None;
+        if let Some(ch) = char::from_u32(unit as u32)
+            && Self::is_printable(ch)
         {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            self.text.push(ch);
             return true;
         }
+        false
     }
-    false
+
+    fn push_utf32(&mut self, codepoint: u32) -> bool {
+        self.pending_high_surrogate = None;
+        if let Some(ch) = char::from_u32(codepoint)
+            && Self::is_printable(ch)
+        {
+            self.text.push(ch);
+            return true;
+        }
+        false
+    }
+
+    fn take(&mut self) -> Option<String> {
+        if self.text.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.text))
+        }
+    }
+}
+
+/// Mirrors winit 0.30's `WM_KEYDOWN` / `WM_CHAR` pairing state so we can detect when
+/// `winit` + `egui-winit` will drop Vietnamese characters (e.g. UniKey/EVKey sending
+/// `WM_KEYDOWN(VK_BACK)` + `WM_CHAR(0x08)` immediately followed by `WM_CHAR('á')`,
+/// which winit coalesces into `"\x08á"` and egui-winit discards as non-printable).
+#[derive(Default)]
+struct KeyCharPairing {
+    winit_expecting_char: bool,
+    paired_with_process_key: bool,
+    paired_with_control_key: bool,
+    coalesced_control_char: bool,
+}
+
+impl KeyCharPairing {
+    fn on_keydown(&mut self, next_belongs: bool, is_process_key: bool, is_control_key: bool) {
+        self.coalesced_control_char = false;
+        if next_belongs {
+            if is_process_key {
+                // winit attaches WM_CHAR to NamedKey::Process, which egui-winit drops.
+                self.winit_expecting_char = false;
+                self.paired_with_process_key = true;
+                self.paired_with_control_key = false;
+            } else {
+                self.winit_expecting_char = true;
+                self.paired_with_process_key = false;
+                self.paired_with_control_key = is_control_key;
+            }
+        } else {
+            self.winit_expecting_char = false;
+            self.paired_with_process_key = false;
+            self.paired_with_control_key = false;
+        }
+    }
+
+    fn on_deadchar(&mut self) {
+        self.winit_expecting_char = false;
+        self.paired_with_process_key = false;
+        self.paired_with_control_key = false;
+        self.coalesced_control_char = false;
+    }
+
+    /// Returns `(buffer_unit, forward_to_winit)`.
+    fn on_char(&mut self, unit: u16, more_char_coming: bool) -> (bool, bool) {
+        let is_ctrl_unit = unit < 0x20 || unit == 0x7F;
+        let expecting = self.winit_expecting_char;
+        let process_paired = self.paired_with_process_key;
+        let control_paired = self.paired_with_control_key;
+        let mut coalesced_ctrl = self.coalesced_control_char;
+
+        let (buffer_unit, forward_to_winit) = if expecting {
+            if is_ctrl_unit && more_char_coming {
+                coalesced_ctrl = true;
+                (false, true)
+            } else if coalesced_ctrl || (control_paired && !is_ctrl_unit) {
+                (!is_ctrl_unit, true)
+            } else {
+                (false, true)
+            }
+        } else {
+            (!is_ctrl_unit, process_paired)
+        };
+
+        if !more_char_coming {
+            self.winit_expecting_char = false;
+            self.paired_with_process_key = false;
+            self.paired_with_control_key = false;
+            self.coalesced_control_char = false;
+        } else {
+            self.coalesced_control_char = coalesced_ctrl;
+        }
+
+        (buffer_unit, forward_to_winit)
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod unicode_hook {
+    use super::{KeyCharPairing, UnicodeInputBuffer};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::Ime::{
+        GCS_RESULTSTR, ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_BACK, VK_ESCAPE, VK_F4, VK_PROCESSKEY, VK_RETURN, VK_TAB,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GWLP_WNDPROC, MSG, PM_NOREMOVE, PeekMessageW,
+        SetWindowLongPtrW, UNICODE_NOCHAR, WM_CHAR, WM_DEADCHAR, WM_IME_CHAR, WM_IME_COMPOSITION,
+        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
+        WM_KEYUP, WM_NCDESTROY, WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_UNICHAR, WNDPROC,
+    };
+
+    struct SubclassEntry {
+        prev_proc: isize,
+        pairing: KeyCharPairing,
+        ime_composing: bool,
+        on_text: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    struct HookState {
+        windows: HashMap<isize, SubclassEntry>,
+        buffer: UnicodeInputBuffer,
+    }
+
+    static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+
+    fn state() -> &'static Mutex<HookState> {
+        HOOK_STATE.get_or_init(|| {
+            Mutex::new(HookState {
+                windows: HashMap::new(),
+                buffer: UnicodeInputBuffer::default(),
+            })
+        })
+    }
+
+    unsafe fn peek_next_kbd_msg(hwnd: HWND) -> Option<MSG> {
+        let mut msg = MSG::default();
+        let has = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) };
+        has.as_bool().then_some(msg)
+    }
+
+    unsafe fn read_ime_result_utf16(hwnd: HWND) -> Vec<u16> {
+        let himc = unsafe { ImmGetContext(hwnd) };
+        if himc.is_invalid() {
+            return Vec::new();
+        }
+        let byte_len = unsafe { ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0) };
+        let mut units = Vec::new();
+        if byte_len > 0 {
+            let count = (byte_len as usize) / 2;
+            units.resize(count, 0u16);
+            let copied = unsafe {
+                ImmGetCompositionStringW(
+                    himc,
+                    GCS_RESULTSTR,
+                    Some(units.as_mut_ptr() as *mut _),
+                    (count * 2) as u32,
+                )
+            };
+            if copied > 0 {
+                units.truncate((copied as usize) / 2);
+            } else {
+                units.clear();
+            }
+        }
+        let _ = unsafe { ImmReleaseContext(hwnd, himc) };
+        units
+    }
+
+    unsafe fn call_prev(prev_proc: isize, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if prev_proc != 0 {
+            let proc: WNDPROC = unsafe { std::mem::transmute(prev_proc) };
+            unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+
+    unsafe extern "system" fn unicode_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd.0 as isize;
+        let prev_proc = {
+            let guard = state().lock().unwrap();
+            guard.windows.get(&key).map(|e| e.prev_proc).unwrap_or(0)
+        };
+
+        match msg {
+            WM_NCDESTROY => {
+                if let Ok(mut guard) = state().lock() {
+                    guard.windows.remove(&key);
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let vk = wparam.0 as u16;
+                let is_sys_f4 = msg == WM_SYSKEYDOWN && vk == VK_F4.0;
+                let next_belongs = if is_sys_f4 {
+                    false
+                } else {
+                    unsafe { peek_next_kbd_msg(hwnd) }
+                        .map(|m| {
+                            !matches!(
+                                m.message,
+                                WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                            )
+                        })
+                        .unwrap_or(false)
+                };
+                let is_process_key = vk == VK_PROCESSKEY.0;
+                let is_control_key =
+                    vk == VK_BACK.0 || vk == VK_RETURN.0 || vk == VK_TAB.0 || vk == VK_ESCAPE.0;
+                if let Ok(mut guard) = state().lock()
+                    && let Some(entry) = guard.windows.get_mut(&key)
+                {
+                    entry
+                        .pairing
+                        .on_keydown(next_belongs, is_process_key, is_control_key);
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_DEADCHAR | WM_SYSDEADCHAR => {
+                if let Ok(mut guard) = state().lock()
+                    && let Some(entry) = guard.windows.get_mut(&key)
+                {
+                    entry.pairing.on_deadchar();
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_CHAR | WM_SYSCHAR => {
+                let unit = wparam.0 as u16;
+                let more_char_coming = unsafe { peek_next_kbd_msg(hwnd) }
+                    .map(|m| matches!(m.message, WM_CHAR | WM_SYSCHAR))
+                    .unwrap_or(false);
+                let (forward_to_winit, repaint_cb) = {
+                    let mut guard = state().lock().unwrap();
+                    let (buffer_unit, forward, cb) = match guard.windows.get_mut(&key) {
+                        Some(entry) => {
+                            let (buf, fwd) = entry.pairing.on_char(unit, more_char_coming);
+                            (buf, fwd, Some(entry.on_text.clone()))
+                        }
+                        None => (false, true, None),
+                    };
+                    if buffer_unit {
+                        let pushed = guard.buffer.push_utf16(unit);
+                        (forward, pushed.then_some(cb).flatten())
+                    } else {
+                        (forward, None)
+                    }
+                };
+                if let Some(cb) = repaint_cb {
+                    cb();
+                }
+                if forward_to_winit {
+                    return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+                }
+                return LRESULT(0);
+            }
+            WM_IME_STARTCOMPOSITION => {
+                if let Ok(mut guard) = state().lock()
+                    && let Some(entry) = guard.windows.get_mut(&key)
+                {
+                    entry.ime_composing = true;
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_IME_ENDCOMPOSITION => {
+                if let Ok(mut guard) = state().lock()
+                    && let Some(entry) = guard.windows.get_mut(&key)
+                {
+                    entry.ime_composing = false;
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_IME_COMPOSITION => {
+                let has_result = (lparam.0 as u32 & GCS_RESULTSTR.0) != 0;
+                let is_composing = state()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.windows.get(&key).map(|e| e.ime_composing))
+                    .unwrap_or(true);
+                if has_result && !is_composing {
+                    let units = unsafe { read_ime_result_utf16(hwnd) };
+                    if !units.is_empty() {
+                        let repaint_cb = {
+                            let mut guard = state().lock().unwrap();
+                            let mut pushed_any = false;
+                            for unit in units {
+                                if guard.buffer.push_utf16(unit) {
+                                    pushed_any = true;
+                                }
+                            }
+                            if pushed_any {
+                                guard.windows.get(&key).map(|e| e.on_text.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(cb) = repaint_cb {
+                            cb();
+                        }
+                    }
+                }
+                return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
+            }
+            WM_IME_CHAR => {
+                let repaint_cb = {
+                    let mut guard = state().lock().unwrap();
+                    let pushed = guard.buffer.push_utf16(wparam.0 as u16);
+                    if pushed {
+                        guard.windows.get(&key).map(|e| e.on_text.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cb) = repaint_cb {
+                    cb();
+                }
+                return LRESULT(0);
+            }
+            WM_UNICHAR => {
+                if wparam.0 as u32 == UNICODE_NOCHAR {
+                    return LRESULT(1);
+                }
+                let repaint_cb = {
+                    let mut guard = state().lock().unwrap();
+                    let pushed = guard.buffer.push_utf32(wparam.0 as u32);
+                    if pushed {
+                        guard.windows.get(&key).map(|e| e.on_text.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cb) = repaint_cb {
+                    cb();
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) }
+    }
+
+    pub fn install(hwnd: isize, on_text: impl Fn() + Send + Sync + 'static) {
+        if hwnd == 0 {
+            return;
+        }
+        let mut guard = state().lock().unwrap();
+        if guard.windows.contains_key(&hwnd) {
+            return;
+        }
+        let prev = unsafe {
+            SetWindowLongPtrW(
+                HWND(hwnd as *mut _),
+                GWLP_WNDPROC,
+                unicode_wndproc as *const () as usize as isize,
+            )
+        };
+        if prev != 0 {
+            guard.windows.insert(
+                hwnd,
+                SubclassEntry {
+                    prev_proc: prev,
+                    pairing: KeyCharPairing::default(),
+                    ime_composing: false,
+                    on_text: Arc::new(on_text),
+                },
+            );
+        }
+    }
+
+    pub fn take_pending_text() -> Option<String> {
+        state().lock().ok()?.buffer.take()
+    }
+}
+
+/// Subclasses the Win32 window so orphaned `WM_CHAR`, `WM_UNICHAR`, `WM_IME_CHAR`,
+/// and `VK_PROCESSKEY`-paired `WM_CHAR` messages sent by Vietnamese input methods
+/// (UniKey, EVKey, OpenKey, GoTiengViet, Windows Telex/VNI) are not dropped by winit.
+#[cfg(target_os = "windows")]
+pub fn install_unicode_input_hook(hwnd: isize, on_text: impl Fn() + Send + Sync + 'static) {
+    unicode_hook::install(hwnd, on_text);
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn exclude_window_by_title(_title: &str) -> bool {
-    true
+pub fn install_unicode_input_hook(_hwnd: isize, _on_text: impl Fn() + Send + Sync + 'static) {}
+
+/// Drains any Vietnamese/Unicode characters captured by the Win32 subclass hook.
+#[cfg(target_os = "windows")]
+pub fn take_pending_unicode_text() -> Option<String> {
+    unicode_hook::take_pending_text()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_pending_unicode_text() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -509,5 +921,67 @@ mod tests {
         assert_eq!(parse_hotkey("Ctrl+A+B"), None);
         assert_eq!(parse_hotkey("Ctrl+"), None);
         assert_eq!(parse_hotkey("Ctrl+UnknownKey"), None);
+    }
+
+    #[test]
+    fn unicode_buffer_decodes_vietnamese_and_surrogates() {
+        let mut buf = super::UnicodeInputBuffer::default();
+        for unit in "Tiếng Việt — Chú thích đĐ ưƯ ơƠ".encode_utf16() {
+            assert!(buf.push_utf16(unit));
+        }
+        // Control chars (Backspace, CR, LF, ESC) must be ignored
+        assert!(!buf.push_utf16(0x0008));
+        assert!(!buf.push_utf16(0x000D));
+        assert!(!buf.push_utf16(0x000A));
+        assert!(!buf.push_utf16(0x001B));
+        // Surrogate pair (😀 U+1F600 = 0xD83D 0xDE00)
+        assert!(!buf.push_utf16(0xD83D));
+        assert!(buf.push_utf16(0xDE00));
+        // Direct UTF-32 (WM_UNICHAR) for 'ệ' (U+1EC7)
+        assert!(buf.push_utf32('ệ' as u32));
+
+        assert_eq!(
+            buf.take().as_deref(),
+            Some("Tiếng Việt — Chú thích đĐ ưƯ ơƠ😀ệ")
+        );
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn key_char_pairing_captures_coalesced_vietnamese_after_backspace() {
+        let mut pairing = super::KeyCharPairing::default();
+        let mut buf = super::UnicodeInputBuffer::default();
+
+        // Normal ASCII 'a' -> handled by winit, not buffered
+        pairing.on_keydown(true, false, false);
+        assert_eq!(pairing.on_char('a' as u16, false), (false, true));
+
+        // Standalone Backspace -> handled by winit, not buffered
+        pairing.on_keydown(true, false, true);
+        assert_eq!(pairing.on_char(0x0008, false), (false, true));
+
+        // UniKey/EVKey: WM_KEYDOWN(VK_BACK) -> WM_CHAR(0x08) -> WM_CHAR('á')
+        pairing.on_keydown(true, false, true);
+        let (buf_bs, fwd_bs) = pairing.on_char(0x0008, true);
+        assert!(!buf_bs && fwd_bs);
+        let (buf_a, fwd_a) = pairing.on_char('á' as u16, false);
+        assert!(buf_a && fwd_a);
+        assert!(buf.push_utf16('á' as u16));
+
+        // Multi-char replacement: WM_KEYDOWN(VK_BACK) -> WM_CHAR(0x08) -> 'ế', 'n', 'g'
+        pairing.on_keydown(true, false, true);
+        assert_eq!(pairing.on_char(0x0008, true), (false, true));
+        for (idx, ch) in ['ế', 'n', 'g'].into_iter().enumerate() {
+            let more = idx < 2;
+            let (should_buf, should_fwd) = pairing.on_char(ch as u16, more);
+            assert!(should_buf && should_fwd);
+            assert!(buf.push_utf16(ch as u16));
+        }
+
+        // Next normal ASCII key after coalesced sequence must NOT be buffered
+        pairing.on_keydown(true, false, false);
+        assert_eq!(pairing.on_char('x' as u16, false), (false, true));
+
+        assert_eq!(buf.take().as_deref(), Some("áếng"));
     }
 }

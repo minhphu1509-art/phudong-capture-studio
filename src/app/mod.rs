@@ -53,6 +53,7 @@ enum HistoryFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayPurpose {
     Screenshot,
+    Window,
     Record,
     Scroll,
 }
@@ -92,6 +93,8 @@ struct OverlayState {
     windows: Vec<(CaptureRect, String)>,
     drag_start: Option<Pos2>,
     drag_current: Option<Pos2>,
+    settle_frames: u8,
+    selected_window_label: Option<String>,
 }
 
 struct PinnedImage {
@@ -129,7 +132,6 @@ pub struct CaptureApp {
     webcam_preview: Option<WebcamPreviewHandle>,
     webcam_preview_tex: Option<TextureHandle>,
     webcam_bubble_float: bool,
-    webcam_bubble_excluded: bool,
     ffmpeg_downloading: bool,
     cached_ffmpeg_version: Option<String>,
     ffmpeg_checked_path: String,
@@ -180,13 +182,14 @@ pub struct CaptureApp {
     compact_bar: bool,
     compact_bar_settle: u8,
     auto_collapse_on_record: bool,
+    hidden_for_record: bool,
     last_recorded_video: Option<PathBuf>,
     app_icon: Option<TextureHandle>,
     donate_qr_tex: Option<TextureHandle>,
     show_donate_modal: bool,
     scroll_cancel: Option<Arc<AtomicBool>>,
     quitting: bool,
-    excluded_from_capture: bool,
+    unicode_hook_installed: bool,
 }
 
 impl CaptureApp {
@@ -228,7 +231,6 @@ impl CaptureApp {
             webcam_preview: None,
             webcam_preview_tex: None,
             webcam_bubble_float: false,
-            webcam_bubble_excluded: false,
             ffmpeg_downloading: false,
             cached_ffmpeg_version: None,
             ffmpeg_checked_path: String::new(),
@@ -277,13 +279,14 @@ impl CaptureApp {
             compact_bar: false,
             compact_bar_settle: 0,
             auto_collapse_on_record: true,
+            hidden_for_record: false,
             last_recorded_video: None,
             app_icon,
             donate_qr_tex,
             show_donate_modal: false,
             scroll_cancel: None,
             quitting: false,
-            excluded_from_capture: false,
+            unicode_hook_installed: false,
             settings,
         };
         if !app.platform.status.is_empty() {
@@ -368,7 +371,7 @@ impl CaptureApp {
         let ctx2 = ctx.clone();
         let label = label.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(280 + delay as u64 * 1000));
+            std::thread::sleep(Duration::from_millis(350 + delay as u64 * 1000));
             match f() {
                 Ok(img) => {
                     let _ = tx.send(AppEvent::Captured(img, label));
@@ -382,15 +385,19 @@ impl CaptureApp {
     }
 
     fn start_region(&mut self, ctx: &egui::Context, purpose: OverlayPurpose) {
-        let monitor_index = self.selected_monitor;
-        if self.settings.hide_app_before_capture {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.monitors = capture::monitors().unwrap_or_else(|_| self.monitors.clone());
+        if self.selected_monitor >= self.monitors.len() {
+            self.selected_monitor = capture::primary_monitor_index();
         }
+        let monitor_index = self.selected_monitor;
+        // Always hide the app window before freezing the monitor so DWM
+        // finishes fading it out and it never blocks or ghosts into the frame.
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         let delay = self.settings.delay_seconds;
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(280 + delay as u64 * 1000));
+            std::thread::sleep(Duration::from_millis(350 + delay as u64 * 1000));
             match capture::capture_monitor(monitor_index) {
                 Ok(image) => {
                     let _ = tx.send(AppEvent::OverlayReady {
@@ -405,7 +412,10 @@ impl CaptureApp {
             }
             ctx2.request_repaint();
         });
-        self.set_status("Kéo chuột để chọn vùng, nhấn Esc để hủy");
+        self.set_status(match purpose {
+            OverlayPurpose::Window => "Di chuột lên cửa sổ cần chụp rồi click, nhấn Esc để hủy",
+            _ => "Kéo chuột để chọn vùng, nhấn Esc để hủy",
+        });
     }
 
     fn capture_full(&mut self, ctx: &egui::Context, all: bool) {
@@ -498,13 +508,8 @@ impl CaptureApp {
                 self.capture_full(&ctx, true);
                 ui.close();
             }
-            if ui.button("Chụp cửa sổ đang hoạt động").clicked() {
-                self.spawn_capture(
-                    &ctx,
-                    self.settings.delay_seconds,
-                    "Cửa sổ đang hoạt động",
-                    capture::capture_focused_window,
-                );
+            if ui.button("Chụp cửa sổ / trình duyệt").clicked() {
+                self.start_region(&ctx, OverlayPurpose::Window);
                 ui.close();
             }
             if ui.button("Chụp cuộn trang (Beta)").clicked() {
@@ -725,9 +730,6 @@ impl CaptureApp {
                                 .clicked()
                         {
                             self.webcam_bubble_float = !self.webcam_bubble_float;
-                            if !self.webcam_bubble_float {
-                                self.webcam_bubble_excluded = false;
-                            }
                         }
                         if ant_danger_button(ui, &tokens, "Dừng & Lưu", Vec2::new(92.0, 30.0))
                             .clicked()
@@ -802,12 +804,7 @@ impl CaptureApp {
                             self.capture_full(&ctx, false);
                         }
                         if ui.button("Cửa sổ").clicked() {
-                            self.spawn_capture(
-                                &ctx,
-                                0,
-                                "Cửa sổ đang hoạt động",
-                                capture::capture_focused_window,
-                            );
+                            self.start_region(&ctx, OverlayPurpose::Window);
                         }
                         if ui.button("Cuộn").clicked() {
                             self.start_region(&ctx, OverlayPurpose::Scroll);
@@ -1083,7 +1080,6 @@ impl CaptureApp {
         }
         self.webcam_preview_tex = None;
         self.webcam_bubble_float = false;
-        self.webcam_bubble_excluded = false;
     }
 
     fn toggle_webcam_preview(&mut self, ctx: &egui::Context) {
@@ -1210,9 +1206,17 @@ impl CaptureApp {
     fn start_recording_async(&mut self, ctx: &egui::Context, cfg: RecordConfig) {
         self.starting_record = true;
         self.set_status("Đang khởi động bộ quay video…");
+        let hide_for_record = self.auto_collapse_on_record;
+        if hide_for_record {
+            self.hidden_for_record = true;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            if hide_for_record {
+                std::thread::sleep(Duration::from_millis(350));
+            }
             let res = recorder::start_recording(cfg).map_err(|e| format!("{e:#}"));
             let _ = tx.send(AppEvent::RecordStarted(res));
             ctx2.request_repaint();
@@ -1266,9 +1270,6 @@ impl CaptureApp {
         }
         let cfg = self.record_config(region);
         self.page = Page::Record;
-        if self.auto_collapse_on_record && !self.compact_bar {
-            self.enter_compact_bar(ctx);
-        }
         if self.settings.countdown_seconds == 0 {
             self.start_recording_async(ctx, cfg);
         } else {
@@ -1352,15 +1353,7 @@ impl CaptureApp {
         match cmd {
             AppCommand::Region => self.start_region(ctx, OverlayPurpose::Screenshot),
             AppCommand::FullScreen => self.capture_full(ctx, false),
-            AppCommand::Window => {
-                self.refresh_sources();
-                self.spawn_capture(
-                    ctx,
-                    0,
-                    "Cửa sổ đang hoạt động",
-                    capture::capture_focused_window,
-                );
-            }
+            AppCommand::Window => self.start_region(ctx, OverlayPurpose::Window),
             AppCommand::Scroll => self.start_region(ctx, OverlayPurpose::Scroll),
             AppCommand::RecordFull => {
                 self.record_source = RecordSource::FullScreen;
@@ -1425,45 +1418,51 @@ impl CaptureApp {
                     monitor_index,
                     purpose,
                 } => {
-                    let texture = load_texture(ctx, "overlay", &image);
+                    let texture = load_overlay_texture(ctx, "overlay", &image);
                     let mon_origin = self
                         .monitors
                         .get(monitor_index)
                         .map(|m| (m.x, m.y))
                         .unwrap_or((0, 0));
-                    let win_rects: Vec<(CaptureRect, String)> = capture::windows()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .filter(|w| !w.minimized)
-                        .filter_map(|w| {
-                            let rx = w.x - mon_origin.0;
-                            let ry = w.y - mon_origin.1;
-                            if rx >= image.width() as i32
-                                || ry >= image.height() as i32
-                                || rx + w.width as i32 <= 0
-                                || ry + w.height as i32 <= 0
-                            {
-                                return None;
-                            }
-                            let x0 = rx.max(0) as u32;
-                            let y0 = ry.max(0) as u32;
-                            let x1 = (rx + w.width as i32).min(image.width() as i32) as u32;
-                            let y1 = (ry + w.height as i32).min(image.height() as i32) as u32;
-                            let r = CaptureRect {
-                                x: x0,
-                                y: y0,
-                                width: x1.saturating_sub(x0),
-                                height: y1.saturating_sub(y0),
-                            }
-                            .clamp_to(image.width(), image.height())?;
-                            let label = if w.app_name.is_empty() {
-                                w.title
-                            } else {
-                                format!("{} — {}", w.app_name, w.title)
-                            };
-                            Some((r, label))
-                        })
-                        .collect();
+                    let win_rects: Vec<(CaptureRect, String)> = if purpose == OverlayPurpose::Window
+                    {
+                        capture::windows_z_order()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|w| !w.minimized)
+                            .filter_map(|w| {
+                                let rx = w.x - mon_origin.0;
+                                let ry = w.y - mon_origin.1;
+                                if rx >= image.width() as i32
+                                    || ry >= image.height() as i32
+                                    || rx + w.width as i32 <= 0
+                                    || ry + w.height as i32 <= 0
+                                {
+                                    return None;
+                                }
+                                let x0 = rx.max(0) as u32;
+                                let y0 = ry.max(0) as u32;
+                                let x1 = (rx + w.width as i32).min(image.width() as i32) as u32;
+                                let y1 = (ry + w.height as i32).min(image.height() as i32) as u32;
+                                let r = CaptureRect {
+                                    x: x0,
+                                    y: y0,
+                                    width: x1.saturating_sub(x0),
+                                    height: y1.saturating_sub(y0),
+                                }
+                                .clamp_to(image.width(), image.height())?;
+                                let label = if w.app_name.is_empty() {
+                                    w.title
+                                } else {
+                                    format!("{} — {}", w.app_name, w.title)
+                                };
+                                Some((r, label))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let (target_size, target_pos) = self.overlay_geometry(ctx, monitor_index, &image);
                     self.overlay = Some(OverlayState {
                         image,
                         texture,
@@ -1472,20 +1471,11 @@ impl CaptureApp {
                         windows: win_rects,
                         drag_start: None,
                         drag_current: None,
+                        settle_frames: 6,
+                        selected_window_label: None,
                     });
-                    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
-                    if let Some(mon) = self.monitors.get(monitor_index) {
-                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(
-                            mon.x as f32,
-                            mon.y as f32,
-                        )));
-                    }
-                    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
-                        egui::WindowLevel::AlwaysOnTop,
-                    ));
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    apply_overlay_viewport(ctx, target_size, target_pos);
+                    ctx.request_repaint();
                 }
                 AppEvent::Error(msg) => {
                     self.scroll_cancel = None;
@@ -1541,12 +1531,18 @@ impl CaptureApp {
                             let out_display = handle.output.display().to_string();
                             self.recorder = Some(handle);
                             self.platform.set_recording_state(true, false);
-                            if self.auto_collapse_on_record && !self.compact_bar {
-                                self.enter_compact_bar(ctx);
+                            if self.auto_collapse_on_record {
+                                self.hidden_for_record = true;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                             }
                             self.set_status(format!("Đang quay: {out_display}"));
                         }
                         Err(e) => {
+                            if self.hidden_for_record {
+                                self.hidden_for_record = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            }
                             if self.compact_bar {
                                 self.exit_compact_bar(ctx);
                             }
@@ -1561,7 +1557,11 @@ impl CaptureApp {
                     if self.webcam_preview.is_none() {
                         self.webcam_preview_tex = None;
                         self.webcam_bubble_float = false;
-                        self.webcam_bubble_excluded = false;
+                    }
+                    if self.hidden_for_record {
+                        self.hidden_for_record = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                     match res {
                         Ok(path) => {
@@ -1625,17 +1625,58 @@ impl CaptureApp {
         }
     }
 
+    fn overlay_geometry(
+        &self,
+        ctx: &egui::Context,
+        monitor_index: usize,
+        image: &RgbaImage,
+    ) -> (Vec2, Pos2) {
+        let ctx_scale = ctx.pixels_per_point().max(1.0);
+        if let Some(mon) = self.monitors.get(monitor_index) {
+            let mon_scale = if mon.scale.is_finite() && mon.scale > 0.5 {
+                mon.scale
+            } else {
+                ctx_scale
+            };
+            let w = (mon.width.max(image.width()) as f32 / mon_scale).max(320.0);
+            let h = (mon.height.max(image.height()) as f32 / mon_scale).max(240.0);
+            let x = mon.x as f32 / ctx_scale;
+            let y = mon.y as f32 / ctx_scale;
+            (Vec2::new(w, h), Pos2::new(x, y))
+        } else {
+            (
+                Vec2::new(
+                    (image.width() as f32 / ctx_scale).max(320.0),
+                    (image.height() as f32 / ctx_scale).max(240.0),
+                ),
+                Pos2::ZERO,
+            )
+        }
+    }
+
     fn finish_overlay(&mut self, ctx: &egui::Context, rect: Option<CaptureRect>) {
         let Some(overlay) = self.overlay.take() else {
             return;
         };
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        let will_hide_for_record = matches!(overlay.purpose, OverlayPurpose::Record)
+            && rect.is_some()
+            && self.auto_collapse_on_record
+            && self.settings.countdown_seconds == 0;
         if self.compact_bar {
-            self.enter_compact_bar(ctx);
+            if !will_hide_for_record {
+                self.enter_compact_bar(ctx);
+            }
         } else {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(980.0, 640.0)));
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1320.0, 860.0)));
+            if !will_hide_for_record {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
         }
         let Some(rect) = rect else {
             self.set_status("Đã hủy chọn vùng");
@@ -1647,6 +1688,16 @@ impl CaptureApp {
             OverlayPurpose::Screenshot => match capture::crop_image(&overlay.image, rect) {
                 Ok(img) => self.on_captured(ctx, img, "Chụp vùng".into()),
                 Err(e) => self.set_error(format!("Lỗi cắt vùng: {e:#}")),
+            },
+            OverlayPurpose::Window => match capture::crop_image(&overlay.image, rect) {
+                Ok(img) => {
+                    let source = overlay
+                        .selected_window_label
+                        .map(|w| format!("Cửa sổ: {w}"))
+                        .unwrap_or_else(|| "Cửa sổ".into());
+                    self.on_captured(ctx, img, source);
+                }
+                Err(e) => self.set_error(format!("Lỗi chụp cửa sổ: {e:#}")),
             },
             OverlayPurpose::Record => {
                 self.selected_monitor = overlay.monitor_index;
@@ -1696,6 +1747,39 @@ fn hotkey_bindings_from_settings(s: &Settings) -> HotkeyBindings {
         record: s.hotkey_record.clone(),
         pause: s.hotkey_pause.clone(),
     }
+}
+
+fn apply_overlay_viewport(ctx: &egui::Context, size: Vec2, pos: Pos2) {
+    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+    ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+    ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(1.0, 1.0)));
+    ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+    ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
+        egui::WindowLevel::AlwaysOnTop,
+    ));
+    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+    ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(ViewportCommand::Focus);
+}
+
+fn load_overlay_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
+    let color = ColorImage::from_rgba_unmultiplied(
+        [img.width() as usize, img.height() as usize],
+        img.as_raw(),
+    );
+    // Avoid NPOT mipmap generation on full-screen overlay textures: faster upload
+    // and prevents OpenGL driver black-texture artifacts on some Windows GPUs.
+    ctx.load_texture(
+        name,
+        color,
+        TextureOptions {
+            magnification: TextureFilter::Nearest,
+            minification: TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: None,
+        },
+    )
 }
 
 fn load_texture(ctx: &egui::Context, name: &str, img: &RgbaImage) -> TextureHandle {
@@ -1816,10 +1900,10 @@ impl CaptureApp {
                     &tokens,
                     "03",
                     "Cửa sổ / Trình duyệt",
-                    "Tự động cắt viền trong suốt của cửa sổ Chrome, Edge, Firefox, App.",
+                    "Di chuột lên cửa sổ Chrome, Edge, Firefox, App bất kỳ rồi click để chụp.",
                     &hk_window,
                 ) {
-                    self.capture_selected_window(&ctx);
+                    self.start_region(&ctx, OverlayPurpose::Window);
                 }
                 if self.action_card(
                     ui,
@@ -1927,6 +2011,9 @@ impl CaptureApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Cửa sổ & Trình duyệt").size(15.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Làm mới").clicked() {
+                            self.refresh_sources();
+                        }
                         ui.checkbox(&mut self.browser_only, "Chỉ trình duyệt");
                     });
                 });
@@ -2154,9 +2241,6 @@ impl CaptureApp {
                         .clicked()
                     {
                         self.webcam_bubble_float = !self.webcam_bubble_float;
-                        if !self.webcam_bubble_float {
-                            self.webcam_bubble_excluded = false;
-                        }
                     }
                 });
             });
@@ -2386,7 +2470,10 @@ impl CaptureApp {
                 });
                 ui.checkbox(
                     &mut self.auto_collapse_on_record,
-                    "Tự thu gọn thanh nổi khi quay",
+                    "Tự ẩn ứng dụng vào khay hệ thống khi quay",
+                )
+                .on_hover_text(
+                    "Ẩn cửa sổ ứng dụng trong lúc quay để không lọt vào video. Dùng Shift+PrintScreen để dừng, Ctrl+Shift+P để tạm dừng, hoặc mở lại từ khay hệ thống.",
                 );
                 if self.settings.video_format == VideoFormat::Mp4 {
                     ui.checkbox(
@@ -2542,16 +2629,11 @@ impl CaptureApp {
                             if ui.button(preview_label).clicked() {
                                 self.toggle_webcam_preview(&ctx);
                             }
-                            if self.webcam_preview.is_some()
-                                && ui
-                                    .checkbox(
-                                        &mut self.webcam_bubble_float,
-                                        "Mở bong bóng nổi trên màn hình",
-                                    )
-                                    .changed()
-                                && !self.webcam_bubble_float
-                            {
-                                self.webcam_bubble_excluded = false;
+                            if self.webcam_preview.is_some() {
+                                ui.checkbox(
+                                    &mut self.webcam_bubble_float,
+                                    "Mở bong bóng nổi trên màn hình",
+                                );
                             }
                         });
                     }
@@ -4214,9 +4296,42 @@ impl CaptureApp {
         let ctx = ui.ctx().clone();
         let screen = ui.max_rect();
         let tokens = self.tokens();
+        let settle_info = self
+            .overlay
+            .as_ref()
+            .filter(|o| o.settle_frames > 0)
+            .map(|o| self.overlay_geometry(&ctx, o.monitor_index, &o.image));
         let Some(overlay) = &mut self.overlay else {
             return;
         };
+        if let Some((target_size, target_pos)) = settle_info {
+            let (is_max, is_fs, current_size, current_pos) = ui.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.maximized.unwrap_or(false),
+                    vp.fullscreen.unwrap_or(false),
+                    vp.inner_rect.map(|r| r.size()),
+                    vp.outer_rect.map(|r| r.min),
+                )
+            });
+            let size_mismatch = current_size.is_none_or(|s| {
+                (s.x - target_size.x).abs() > 4.0 || (s.y - target_size.y).abs() > 4.0
+            });
+            let pos_mismatch = current_pos.is_none_or(|p| {
+                (p.x - target_pos.x).abs() > 8.0 || (p.y - target_pos.y).abs() > 8.0
+            });
+            if is_max || is_fs || size_mismatch || pos_mismatch {
+                apply_overlay_viewport(&ctx, target_size, target_pos);
+                overlay.settle_frames -= 1;
+                ctx.request_repaint();
+            } else {
+                overlay.settle_frames = 0;
+            }
+        }
+        if screen.width() <= 1.0 || screen.height() <= 1.0 {
+            ctx.request_repaint();
+            return;
+        }
         let painter = ui.painter_at(screen);
         painter.image(
             overlay.texture.id(),
@@ -4230,8 +4345,10 @@ impl CaptureApp {
             .hover_pos()
             .or_else(|| response.interact_pointer_pos());
         if response.drag_started() {
-            overlay.drag_start = response.interact_pointer_pos();
-            overlay.drag_current = overlay.drag_start;
+            overlay.drag_start = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos());
+            overlay.drag_current = response.interact_pointer_pos().or(overlay.drag_start);
         }
         if response.dragged() {
             overlay.drag_current = response.interact_pointer_pos();
@@ -4240,61 +4357,74 @@ impl CaptureApp {
         let sx = overlay.image.width() as f32 / screen.width();
         let sy = overlay.image.height() as f32 / screen.height();
 
-        // Find hovered window when not actively dragging a large region
-        let hovered_win = if overlay.drag_start.is_none() {
-            pointer.and_then(|pos| {
-                let ix = ((pos.x - screen.min.x) * sx) as i32;
-                let iy = ((pos.y - screen.min.y) * sy) as i32;
-                if ix < 0 || iy < 0 {
-                    return None;
-                }
-                let (ux, uy) = (ix as u32, iy as u32);
-                overlay
-                    .windows
-                    .iter()
-                    .find(|(r, _)| ux >= r.x && ux < r.x + r.width && uy >= r.y && uy < r.y + r.height)
-                    .cloned()
-            })
-        } else {
-            None
-        };
+        // Highlight topmost window under cursor in Window Picker mode (native Z-order)
+        let hovered_win =
+            if overlay.purpose == OverlayPurpose::Window && overlay.drag_start.is_none() {
+                pointer.and_then(|pos| {
+                    let ix = ((pos.x - screen.min.x) * sx) as i32;
+                    let iy = ((pos.y - screen.min.y) * sy) as i32;
+                    if ix < 0 || iy < 0 {
+                        return None;
+                    }
+                    let (ux, uy) = (ix as u32, iy as u32);
+                    overlay
+                        .windows
+                        .iter()
+                        .find(|(r, _)| {
+                            ux >= r.x && ux < r.x + r.width && uy >= r.y && uy < r.y + r.height
+                        })
+                        .cloned()
+                })
+            } else {
+                None
+            };
 
         if let Some((wr, ref wlabel)) = hovered_win {
             let w_screen = Rect::from_min_max(
-                Pos2::new(screen.min.x + wr.x as f32 / sx, screen.min.y + wr.y as f32 / sy),
+                Pos2::new(
+                    screen.min.x + wr.x as f32 / sx,
+                    screen.min.y + wr.y as f32 / sy,
+                ),
                 Pos2::new(
                     screen.min.x + (wr.x + wr.width) as f32 / sx,
                     screen.min.y + (wr.y + wr.height) as f32 / sy,
                 ),
-            );
+            )
+            .intersect(screen);
             let uv = Rect::from_min_max(
                 Pos2::new(
-                    wr.x as f32 / overlay.image.width() as f32,
-                    wr.y as f32 / overlay.image.height() as f32,
+                    (wr.x as f32 / overlay.image.width() as f32).clamp(0.0, 1.0),
+                    (wr.y as f32 / overlay.image.height() as f32).clamp(0.0, 1.0),
                 ),
                 Pos2::new(
-                    (wr.x + wr.width) as f32 / overlay.image.width() as f32,
-                    (wr.y + wr.height) as f32 / overlay.image.height() as f32,
+                    ((wr.x + wr.width) as f32 / overlay.image.width() as f32).clamp(0.0, 1.0),
+                    ((wr.y + wr.height) as f32 / overlay.image.height() as f32).clamp(0.0, 1.0),
                 ),
             );
             painter.image(overlay.texture.id(), w_screen, uv, Color32::WHITE);
             painter.rect_stroke(
                 w_screen,
                 CornerRadius::ZERO,
-                Stroke::new(2.0, tokens.primary),
+                Stroke::new(2.5, tokens.primary),
                 StrokeKind::Inside,
             );
             let tip = format!("Click chọn cửa sổ: {wlabel} ({}×{})", wr.width, wr.height);
             painter.rect_filled(
                 Rect::from_min_size(
-                    Pos2::new(w_screen.min.x + 6.0, (w_screen.min.y + 6.0).max(screen.min.y + 58.0)),
-                    Vec2::new((tip.len() as f32 * 7.2).clamp(220.0, 520.0), 26.0),
+                    Pos2::new(
+                        (w_screen.min.x + 6.0).min((screen.max.x - 240.0).max(screen.min.x + 6.0)),
+                        (w_screen.min.y + 6.0).max(screen.min.y + 58.0),
+                    ),
+                    Vec2::new((tip.chars().count() as f32 * 7.2).clamp(220.0, 560.0), 26.0),
                 ),
                 CornerRadius::same(6),
                 Color32::from_black_alpha(205),
             );
             painter.text(
-                Pos2::new(w_screen.min.x + 14.0, (w_screen.min.y + 12.0).max(screen.min.y + 64.0)),
+                Pos2::new(
+                    (w_screen.min.x + 14.0).min((screen.max.x - 232.0).max(screen.min.x + 14.0)),
+                    (w_screen.min.y + 12.0).max(screen.min.y + 64.0),
+                ),
                 egui::Align2::LEFT_TOP,
                 tip,
                 egui::FontId::proportional(13.0),
@@ -4302,12 +4432,15 @@ impl CaptureApp {
             );
         }
 
-        if response.clicked() && let Some((wr, _)) = hovered_win {
+        if response.clicked()
+            && let Some((wr, wlabel)) = hovered_win
+        {
+            overlay.selected_window_label = Some(wlabel);
             finished = Some(Some(wr));
         }
 
         if response.drag_stopped()
-            && let (Some(a), Some(b)) = (overlay.drag_start, overlay.drag_current)
+            && let (Some(a), Some(b)) = (overlay.drag_start.take(), overlay.drag_current.take())
         {
             let rect = CaptureRect::from_points(
                 (a.x - screen.min.x) * sx,
@@ -4316,54 +4449,62 @@ impl CaptureApp {
                 (b.y - screen.min.y) * sy,
             )
             .clamp_to(overlay.image.width(), overlay.image.height());
-            finished = Some(rect);
+            if let Some(r) = rect
+                && r.width >= 4
+                && r.height >= 4
+            {
+                finished = Some(Some(r));
+            }
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             finished = Some(None);
         }
         if let (Some(a), Some(b)) = (overlay.drag_start, overlay.drag_current) {
-            let sel = Rect::from_two_pos(a, b);
-            let uv = Rect::from_min_max(
-                Pos2::new(
-                    (sel.min.x - screen.min.x) / screen.width(),
-                    (sel.min.y - screen.min.y) / screen.height(),
-                ),
-                Pos2::new(
-                    (sel.max.x - screen.min.x) / screen.width(),
-                    (sel.max.y - screen.min.y) / screen.height(),
-                ),
-            );
-            painter.image(overlay.texture.id(), sel, uv, Color32::WHITE);
-            painter.rect_stroke(
-                sel,
-                CornerRadius::ZERO,
-                Stroke::new(2.0, tokens.primary),
-                StrokeKind::Inside,
-            );
-            let sx = overlay.image.width() as f32 / screen.width();
-            let sy = overlay.image.height() as f32 / screen.height();
-            let snapped = CaptureRect::from_points(
-                (sel.min.x - screen.min.x) * sx,
-                (sel.min.y - screen.min.y) * sy,
-                (sel.max.x - screen.min.x) * sx,
-                (sel.max.y - screen.min.y) * sy,
-            );
-            let label = format!("{} × {} px", snapped.width, snapped.height);
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(sel.min.x, (sel.min.y - 32.0).max(screen.min.y + 4.0)),
-                    Vec2::new(146.0, 26.0),
-                ),
-                CornerRadius::same(6),
-                Color32::from_black_alpha(205),
-            );
-            painter.text(
-                Pos2::new(sel.min.x + 10.0, (sel.min.y - 26.0).max(screen.min.y + 10.0)),
-                egui::Align2::LEFT_TOP,
-                label,
-                egui::FontId::proportional(14.0),
-                Color32::WHITE,
-            );
+            let sel = Rect::from_two_pos(a, b).intersect(screen);
+            if sel.width() > 0.5 && sel.height() > 0.5 {
+                let uv = Rect::from_min_max(
+                    Pos2::new(
+                        ((sel.min.x - screen.min.x) / screen.width()).clamp(0.0, 1.0),
+                        ((sel.min.y - screen.min.y) / screen.height()).clamp(0.0, 1.0),
+                    ),
+                    Pos2::new(
+                        ((sel.max.x - screen.min.x) / screen.width()).clamp(0.0, 1.0),
+                        ((sel.max.y - screen.min.y) / screen.height()).clamp(0.0, 1.0),
+                    ),
+                );
+                painter.image(overlay.texture.id(), sel, uv, Color32::WHITE);
+                painter.rect_stroke(
+                    sel,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, tokens.primary),
+                    StrokeKind::Inside,
+                );
+                let snapped = CaptureRect::from_points(
+                    (sel.min.x - screen.min.x) * sx,
+                    (sel.min.y - screen.min.y) * sy,
+                    (sel.max.x - screen.min.x) * sx,
+                    (sel.max.y - screen.min.y) * sy,
+                );
+                let label = format!("{} × {} px", snapped.width, snapped.height);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(sel.min.x, (sel.min.y - 32.0).max(screen.min.y + 4.0)),
+                        Vec2::new(146.0, 26.0),
+                    ),
+                    CornerRadius::same(6),
+                    Color32::from_black_alpha(205),
+                );
+                painter.text(
+                    Pos2::new(
+                        sel.min.x + 10.0,
+                        (sel.min.y - 26.0).max(screen.min.y + 10.0),
+                    ),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    egui::FontId::proportional(14.0),
+                    Color32::WHITE,
+                );
+            }
         }
         if let Some(pos) = pointer {
             painter.line_segment(
@@ -4439,14 +4580,15 @@ impl CaptureApp {
             }
         }
         let purpose_label = match overlay.purpose {
-            OverlayPurpose::Screenshot => "Kéo để chụp vùng",
-            OverlayPurpose::Record => "Kéo để chọn vùng quay",
-            OverlayPurpose::Scroll => "Kéo chọn vùng trang cần chụp cuộn",
+            OverlayPurpose::Screenshot => "Kéo để chụp vùng · thả chuột để xác nhận · Esc hủy",
+            OverlayPurpose::Window => "Click chọn cửa sổ nổi bật hoặc kéo chọn vùng · Esc hủy",
+            OverlayPurpose::Record => "Kéo để chọn vùng quay · thả chuột để xác nhận · Esc hủy",
+            OverlayPurpose::Scroll => "Kéo chọn vùng trang cần chụp cuộn · thả chuột để xác nhận · Esc hủy",
         };
         painter.rect_filled(
             Rect::from_center_size(
                 Pos2::new(screen.center().x, screen.min.y + 32.0),
-                Vec2::new(520.0, 40.0),
+                Vec2::new(560.0, 40.0),
             ),
             CornerRadius::same(20),
             Color32::from_black_alpha(205),
@@ -4454,7 +4596,7 @@ impl CaptureApp {
         painter.text(
             Pos2::new(screen.center().x, screen.min.y + 32.0),
             egui::Align2::CENTER_CENTER,
-            format!("{purpose_label} · thả chuột để xác nhận · Esc hủy"),
+            purpose_label,
             egui::FontId::proportional(15.0),
             Color32::WHITE,
         );
@@ -4521,6 +4663,12 @@ fn draw_annotation_preview(
 }
 
 impl eframe::App for CaptureApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(text) = crate::platform::take_pending_unicode_text() {
+            raw_input.events.push(egui::Event::Text(text));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let theme_key = (self.settings.dark_mode, self.settings.accent);
@@ -4531,14 +4679,18 @@ impl eframe::App for CaptureApp {
         }
         let tokens = self.tokens();
 
-        if !self.excluded_from_capture {
+        if !self.unicode_hook_installed {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(handle) = frame.window_handle()
                 && let RawWindowHandle::Win32(win) = handle.as_raw()
             {
-                crate::platform::exclude_window_from_capture(win.hwnd.get());
+                let hwnd = win.hwnd.get();
+                let repaint_ctx = ctx.clone();
+                crate::platform::install_unicode_input_hook(hwnd, move || {
+                    repaint_ctx.request_repaint();
+                });
             }
-            self.excluded_from_capture = true;
+            self.unicode_hook_installed = true;
         }
         self.poll_events(&ctx);
         if self.webcam_preview.is_some() {
@@ -4684,14 +4836,7 @@ impl eframe::App for CaptureApp {
             );
             if !keep_open {
                 self.webcam_bubble_float = false;
-                self.webcam_bubble_excluded = false;
-            } else if !self.webcam_bubble_excluded
-                && crate::platform::exclude_window_by_title("Webcam Preview — PhuDong")
-            {
-                self.webcam_bubble_excluded = true;
             }
-        } else if !self.webcam_bubble_float {
-            self.webcam_bubble_excluded = false;
         }
         if self.compact_bar {
             if self.compact_bar_settle > 0 {

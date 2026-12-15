@@ -34,6 +34,17 @@ pub struct WindowInfo {
     pub is_browser: bool,
 }
 
+/// Monitor/region screenshots from physical displays are always opaque.
+/// Some Windows capture paths (GDI/DWM/mixed surfaces) leave `alpha = 0` on
+/// parts of the frame while other pixels have `alpha = 255`; forcing `255`
+/// prevents egui's premultiplied alpha pipeline from turning those areas black.
+pub fn force_opaque(mut img: RgbaImage) -> RgbaImage {
+    for p in img.pixels_mut() {
+        p[3] = 255;
+    }
+    img
+}
+
 /// Some capture backends return RGB data with a zero alpha channel. Treat a
 /// completely transparent frame as opaque; partially transparent window
 /// corners are preserved.
@@ -44,6 +55,26 @@ pub fn normalize_capture_alpha(mut img: RgbaImage) -> RgbaImage {
         }
     }
     img
+}
+
+/// Detect an all-black WGC window capture (common when capturing hardware-
+/// accelerated/occluded Chrome, Edge, or Electron windows via CreateForWindow).
+pub fn is_all_black(img: &RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return true;
+    }
+    let step_x = (w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    for y in (0..h).step_by(step_y as usize) {
+        for x in (0..w).step_by(step_x as usize) {
+            let p = img.get_pixel(x, y);
+            if p[0] > 2 || p[1] > 2 || p[2] > 2 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Remove only fully/nearly transparent outer rows and columns, which are
@@ -114,7 +145,7 @@ pub fn primary_monitor_index() -> usize {
 }
 
 pub fn capture_monitor(index: usize) -> Result<RgbaImage> {
-    Ok(normalize_capture_alpha(
+    Ok(force_opaque(
         monitor_by_index(index)?
             .capture_image()
             .context("Chụp màn hình thất bại")?,
@@ -156,7 +187,7 @@ pub fn capture_region(monitor_index: usize, rect: Rect) -> Result<RgbaImage> {
     let rect = rect
         .clamp_to(monitor.width().unwrap_or(0), monitor.height().unwrap_or(0))
         .context("Vùng chụp không hợp lệ")?;
-    Ok(normalize_capture_alpha(
+    Ok(force_opaque(
         monitor
             .capture_region(rect.x, rect.y, rect.width, rect.height)
             .context("Chụp vùng thất bại")?,
@@ -190,21 +221,45 @@ fn is_browser(app: &str, title: &str) -> bool {
     .any(|b| hay.contains(b))
 }
 
-pub fn windows() -> Result<Vec<WindowInfo>> {
+fn is_ignored_system_window(app_name: &str, title: &str) -> bool {
+    let title_l = title.trim().to_lowercase();
+    let app_l = app_name.trim().to_lowercase();
+    matches!(
+        title_l.as_str(),
+        "program manager"
+            | "windows input experience"
+            | "default ime"
+            | "msctfime ui"
+            | "nvidia geforce overlay"
+    ) || app_l == "textinputhost.exe"
+}
+
+/// Enumerate visible application windows in native OS Z-order (topmost first),
+/// excluding PhuDong Capture Studio's own windows and system shell overlays.
+pub fn windows_z_order() -> Result<Vec<WindowInfo>> {
     let list = xcap::Window::all().context("Không liệt kê được cửa sổ")?;
+    let self_pid = std::process::id();
     let mut out = Vec::new();
     for (index, w) in list.iter().enumerate() {
+        let pid = w.pid().unwrap_or(0);
+        if pid == self_pid {
+            continue;
+        }
         let title = w.title().unwrap_or_default();
         let app_name = w.app_name().unwrap_or_default();
         let width = w.width().unwrap_or(0);
         let height = w.height().unwrap_or(0);
-        if width < 80 || height < 60 || title.trim().is_empty() {
+        if width < 80
+            || height < 60
+            || title.trim().is_empty()
+            || is_ignored_system_window(&app_name, &title)
+        {
             continue;
         }
         out.push(WindowInfo {
             index,
             id: w.id().unwrap_or(index as u32),
-            pid: w.pid().unwrap_or(0),
+            pid,
             is_browser: is_browser(&app_name, &title),
             app_name,
             title,
@@ -216,8 +271,67 @@ pub fn windows() -> Result<Vec<WindowInfo>> {
             focused: w.is_focused().unwrap_or(false),
         });
     }
+    Ok(out)
+}
+
+pub fn windows() -> Result<Vec<WindowInfo>> {
+    let mut out = windows_z_order()?;
     out.sort_by_key(|w| (!w.is_browser, !w.focused, w.title.to_lowercase()));
     Ok(out)
+}
+
+fn capture_window_from_monitor_bounds(x: i32, y: i32, width: u32, height: u32) -> Result<RgbaImage> {
+    let infos = monitors()?;
+    let cx = x + width as i32 / 2;
+    let cy = y + height as i32 / 2;
+    let mon = infos
+        .iter()
+        .find(|m| {
+            cx >= m.x && cx < m.x + m.width as i32 && cy >= m.y && cy < m.y + m.height as i32
+        })
+        .or_else(|| infos.iter().find(|m| m.primary))
+        .or_else(|| infos.first())
+        .context("Không xác định được màn hình chứa cửa sổ")?;
+    let full = capture_monitor(mon.index)?;
+    let rx = x - mon.x;
+    let ry = y - mon.y;
+    let x0 = rx.max(0) as u32;
+    let y0 = ry.max(0) as u32;
+    let x1 = (rx + width as i32).min(full.width() as i32).max(0) as u32;
+    let y1 = (ry + height as i32).min(full.height() as i32).max(0) as u32;
+    let rect = Rect {
+        x: x0,
+        y: y0,
+        width: x1.saturating_sub(x0),
+        height: y1.saturating_sub(y0),
+    };
+    crop_image(&full, rect)
+}
+
+fn capture_xcap_window(window: &xcap::Window) -> Result<RgbaImage> {
+    if window.is_minimized().unwrap_or(false) {
+        bail!("Cửa sổ đang thu nhỏ, hãy mở lại cửa sổ trước khi chụp");
+    }
+    let bounds = (
+        window.x().unwrap_or(0),
+        window.y().unwrap_or(0),
+        window.width().unwrap_or(0),
+        window.height().unwrap_or(0),
+    );
+    match window.capture_image() {
+        Ok(raw) => {
+            let cleaned = trim_transparent_border(normalize_capture_alpha(raw));
+            if !is_all_black(&cleaned) {
+                return Ok(cleaned);
+            }
+            // Fallback to monitor crop if WGC returned an all-black frame
+            // (e.g. hardware-accelerated Chrome/Edge/Electron window).
+            capture_window_from_monitor_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
+                .or(Ok(cleaned))
+        }
+        Err(err) => capture_window_from_monitor_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
+            .with_context(|| format!("Chụp cửa sổ thất bại: {err}")),
+    }
 }
 
 pub fn capture_window(index: usize) -> Result<RgbaImage> {
@@ -226,12 +340,7 @@ pub fn capture_window(index: usize) -> Result<RgbaImage> {
         bail!("Cửa sổ không còn tồn tại, hãy làm mới danh sách");
     }
     let window = list.swap_remove(index);
-    if window.is_minimized().unwrap_or(false) {
-        bail!("Cửa sổ đang thu nhỏ, hãy mở lại cửa sổ trước khi chụp");
-    }
-    Ok(trim_transparent_border(normalize_capture_alpha(
-        window.capture_image().context("Chụp cửa sổ thất bại")?,
-    )))
+    capture_xcap_window(&window)
 }
 
 pub fn capture_window_by_id(id: u32) -> Result<RgbaImage> {
@@ -240,18 +349,15 @@ pub fn capture_window_by_id(id: u32) -> Result<RgbaImage> {
         .into_iter()
         .find(|w| w.id().ok() == Some(id))
         .context("Cửa sổ không còn tồn tại, hãy làm mới danh sách")?;
-    if window.is_minimized().unwrap_or(false) {
-        bail!("Cửa sổ đang thu nhỏ, hãy mở lại cửa sổ trước khi chụp");
-    }
-    Ok(trim_transparent_border(normalize_capture_alpha(
-        window.capture_image().context("Chụp cửa sổ thất bại")?,
-    )))
+    capture_xcap_window(&window)
 }
 
 pub fn capture_focused_window() -> Result<RgbaImage> {
-    let info = windows()?
-        .into_iter()
+    let list = windows_z_order()?;
+    let info = list
+        .iter()
         .find(|w| w.focused && !w.minimized)
+        .or_else(|| list.iter().find(|w| !w.minimized))
         .context("Không tìm thấy cửa sổ đang hoạt động")?;
     capture_window_by_id(info.id)
 }
@@ -542,6 +648,24 @@ pub fn scrolling_capture(
 mod tests {
     use super::*;
     use image::Rgba;
+    #[test]
+    fn force_opaque_fixes_mixed_zero_alpha_pixels() {
+        let mut img = RgbaImage::from_pixel(4, 4, Rgba([120, 180, 240, 0]));
+        img.put_pixel(0, 0, Rgba([10, 20, 30, 255]));
+        let out = force_opaque(img);
+        assert!(out.pixels().all(|p| p[3] == 255));
+        assert_eq!(*out.get_pixel(2, 2), Rgba([120, 180, 240, 255]));
+    }
+
+    #[test]
+    fn is_all_black_detects_blank_frames() {
+        let black = RgbaImage::from_pixel(32, 32, Rgba([0, 0, 0, 255]));
+        assert!(is_all_black(&black));
+        let mut non_black = black.clone();
+        non_black.put_pixel(16, 16, Rgba([40, 50, 60, 255]));
+        assert!(!is_all_black(&non_black));
+    }
+
     #[test]
     fn transparent_window_margin_is_trimmed() {
         let mut img = RgbaImage::from_pixel(20, 16, Rgba([0, 0, 0, 0]));
