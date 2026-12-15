@@ -749,7 +749,7 @@ impl CaptureApp {
                             self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
                         }
                     } else if self.starting_record {
-                        ant_tag(ui, "Đang khởi động…", tokens.warning, tokens.warning_bg);
+                        ant_tag(ui, "Đang khởi động quay…", tokens.warning, tokens.warning_bg);
                     } else if self.stopping_record {
                         ant_tag(ui, "Đang lưu…", tokens.primary, tokens.primary_bg);
                     } else if let Some((deadline, _)) = &self.pending_record {
@@ -1266,6 +1266,9 @@ impl CaptureApp {
         }
         let cfg = self.record_config(region);
         self.page = Page::Record;
+        if self.auto_collapse_on_record && !self.compact_bar {
+            self.enter_compact_bar(ctx);
+        }
         if self.settings.countdown_seconds == 0 {
             self.start_recording_async(ctx, cfg);
         } else {
