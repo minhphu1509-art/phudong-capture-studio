@@ -4,7 +4,10 @@ use crate::annotation::{Annotation, ResizeCorner, Tool, render_annotations};
 use crate::capture::{self, MonitorInfo, WindowInfo};
 use crate::effects::{self, Adjustments};
 use crate::geometry::Rect as CaptureRect;
-use crate::platform::{AppCommand, HotkeyBindings, Platform};
+use crate::platform::{
+    AppCommand, FloatingBarAction, FloatingBarMode, FloatingBarState, FloatingRecordBar,
+    HotkeyBindings, Platform,
+};
 use crate::recorder::{self, RecordConfig, RecorderHandle, WebcamPreviewHandle};
 use crate::settings::{
     FrameStyle, ImageFormat, Settings, VideoFormat, VideoQuality, WebcamPosition,
@@ -181,8 +184,12 @@ pub struct CaptureApp {
     video_tool_busy: bool,
     compact_bar: bool,
     compact_bar_settle: u8,
+    compact_bar_user_pos: Option<Pos2>,
     auto_collapse_on_record: bool,
     hidden_for_record: bool,
+    floating_bar: FloatingRecordBar,
+    floating_bar_active: bool,
+    last_webcam_frame_sig: Option<(usize, u32, u32, u64)>,
     last_recorded_video: Option<PathBuf>,
     app_icon: Option<TextureHandle>,
     donate_qr_tex: Option<TextureHandle>,
@@ -205,6 +212,10 @@ impl CaptureApp {
             .map(|img| load_texture(&cc.egui_ctx, "donate-qr", &img.to_rgba8()));
         let (tx, rx) = channel();
         let platform = Platform::new_with_hotkeys(&hotkey_bindings_from_settings(&settings));
+        let bar_repaint_ctx = cc.egui_ctx.clone();
+        let floating_bar = FloatingRecordBar::new(move || {
+            bar_repaint_ctx.request_repaint();
+        });
         let mut app = Self {
             platform,
             page: Page::Capture,
@@ -278,8 +289,12 @@ impl CaptureApp {
             video_tool_busy: false,
             compact_bar: false,
             compact_bar_settle: 0,
+            compact_bar_user_pos: None,
             auto_collapse_on_record: true,
             hidden_for_record: false,
+            floating_bar,
+            floating_bar_active: false,
+            last_webcam_frame_sig: None,
             last_recorded_video: None,
             app_icon,
             donate_qr_tex,
@@ -576,15 +591,18 @@ impl CaptureApp {
                 960.0
             };
             let bar_w = 920.0f32.min((mon_logical_w - 24.0).max(600.0));
-            let mon_x = m.x as f32 / ctx_scale;
-            let mon_y = m.y as f32 / ctx_scale;
-            let cx = mon_x + (mon_logical_w - bar_w) * 0.5;
-            (
-                Vec2::new(bar_w, bar_h),
-                Pos2::new(cx.max(mon_x + 12.0), mon_y + 8.0),
-            )
+            let default_pos = {
+                let mon_x = m.x as f32 / ctx_scale;
+                let mon_y = m.y as f32 / ctx_scale;
+                let cx = mon_x + (mon_logical_w - bar_w) * 0.5;
+                Pos2::new(cx.max(mon_x + 12.0), mon_y + 8.0)
+            };
+            (Vec2::new(bar_w, bar_h), self.compact_bar_user_pos.unwrap_or(default_pos))
         } else {
-            (Vec2::new(920.0, bar_h), Pos2::new(240.0, 8.0))
+            (
+                Vec2::new(920.0, bar_h),
+                self.compact_bar_user_pos.unwrap_or(Pos2::new(240.0, 8.0)),
+            )
         }
     }
 
@@ -685,21 +703,32 @@ impl CaptureApp {
 
                     // When actively recording, show focused recording controls
                     if let Some((is_paused, elapsed, can_pause, has_webcam, laser_on)) = rec_info {
-                        ant_tag(
-                            ui,
-                            &format!(
-                                "{} {:02}:{:02}",
-                                if is_paused { "II" } else { "REC" },
-                                elapsed.as_secs() / 60,
-                                elapsed.as_secs() % 60
-                            ),
-                            tokens.error,
-                            tokens.error_bg,
-                        );
+                        let (badge_text, badge_fg, badge_bg) = if is_paused {
+                            (
+                                format!(
+                                    "TẠM DỪNG {:02}:{:02}",
+                                    elapsed.as_secs() / 60,
+                                    elapsed.as_secs() % 60
+                                ),
+                                tokens.warning,
+                                tokens.warning_bg,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "REC {:02}:{:02}",
+                                    elapsed.as_secs() / 60,
+                                    elapsed.as_secs() % 60
+                                ),
+                                tokens.error,
+                                tokens.error_bg,
+                            )
+                        };
+                        ant_tag(ui, &badge_text, badge_fg, badge_bg);
                         let pause_resp = ui
                             .add_enabled(
                                 can_pause,
-                                egui::Button::new(if is_paused { "Tiếp" } else { "Tạm dừng" }),
+                                egui::Button::new(if is_paused { "Tiếp tục" } else { "Tạm dừng" }),
                             )
                             .on_disabled_hover_text(
                                 "Không hỗ trợ tạm dừng khi đang quay kèm âm thanh hoặc webcam (tránh lệch tiếng/hình)",
@@ -1209,6 +1238,9 @@ impl CaptureApp {
         let hide_for_record = self.auto_collapse_on_record;
         if hide_for_record {
             self.hidden_for_record = true;
+            if FloatingRecordBar::is_supported() {
+                self.floating_bar_active = true;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         let tx = self.tx.clone();
@@ -1275,6 +1307,11 @@ impl CaptureApp {
         } else {
             let wait = Duration::from_secs(self.settings.countdown_seconds as u64);
             self.pending_record = Some((Instant::now() + wait, cfg));
+            if self.auto_collapse_on_record && FloatingRecordBar::is_supported() {
+                self.hidden_for_record = true;
+                self.floating_bar_active = true;
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            }
             self.set_status(format!(
                 "Bắt đầu quay sau {} giây…",
                 self.settings.countdown_seconds
@@ -1389,9 +1426,15 @@ impl CaptureApp {
                 }
             }
             AppCommand::CompactBar => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                self.hidden_for_record = false;
                 self.enter_compact_bar(ctx);
             }
             AppCommand::Show => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                self.hidden_for_record = false;
                 if self.compact_bar {
                     self.exit_compact_bar(ctx);
                 }
@@ -1399,11 +1442,141 @@ impl CaptureApp {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             }
             AppCommand::Quit => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
                 self.stop_webcam_preview();
                 self.quitting = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+    }
+
+    fn handle_floating_bar_action(&mut self, ctx: &egui::Context, action: FloatingBarAction) {
+        match action {
+            FloatingBarAction::Stop => self.stop_recording(ctx),
+            FloatingBarAction::TogglePause => {
+                if let Some(r) = &mut self.recorder
+                    && r.supports_pause()
+                {
+                    r.toggle_pause();
+                    let paused = r.is_paused();
+                    self.platform.set_recording_state(true, paused);
+                    self.set_status(if paused {
+                        "Đã tạm dừng quay video"
+                    } else {
+                        "Đã tiếp tục quay video"
+                    });
+                }
+            }
+            FloatingBarAction::Snapshot => self.capture_snapshot_while_recording(ctx),
+            FloatingBarAction::ToggleLaser => {
+                if let Some(r) = &self.recorder {
+                    r.toggle_laser();
+                }
+            }
+            FloatingBarAction::ToggleWebcam => {
+                self.webcam_bubble_float = !self.webcam_bubble_float;
+            }
+            FloatingBarAction::OpenVideo => {
+                if let Some(path) = &self.last_recorded_video {
+                    let _ = open::that(path);
+                }
+            }
+            FloatingBarAction::OpenFolder => {
+                if let Some(path) = &self.last_recorded_video
+                    && let Some(parent) = path.parent()
+                {
+                    let _ = open::that(parent);
+                }
+            }
+            FloatingBarAction::ExpandStudio => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                self.hidden_for_record = false;
+                if self.compact_bar {
+                    self.exit_compact_bar(ctx);
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            FloatingBarAction::Dismiss => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                self.last_recorded_video = None;
+                if self.hidden_for_record {
+                    self.hidden_for_record = false;
+                    if !self.settings.minimize_to_tray {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
+            }
+            FloatingBarAction::CancelCountdown => {
+                self.pending_record = None;
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                if self.hidden_for_record {
+                    self.hidden_for_record = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                self.set_status("Đã hủy đếm ngược quay video");
+            }
+        }
+    }
+
+    fn sync_floating_bar(&mut self, ctx: &egui::Context) {
+        if !self.floating_bar_active || !FloatingRecordBar::is_supported() {
+            self.floating_bar.hide();
+            return;
+        }
+        let mode = if let Some(rec) = &self.recorder {
+            FloatingBarMode::Recording {
+                elapsed_secs: rec.elapsed().as_secs(),
+                paused: rec.is_paused(),
+                can_pause: rec.supports_pause(),
+                laser_on: rec.is_laser_enabled(),
+                has_webcam: rec.has_webcam,
+                webcam_float: self.webcam_bubble_float,
+            }
+        } else if self.stopping_record {
+            FloatingBarMode::Stopping
+        } else if self.starting_record {
+            FloatingBarMode::Starting
+        } else if let Some((deadline, _)) = &self.pending_record {
+            FloatingBarMode::Countdown {
+                seconds_left: deadline.saturating_duration_since(Instant::now()).as_secs() + 1,
+            }
+        } else if let Some(path) = &self.last_recorded_video {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            FloatingBarMode::Saved { file_name }
+        } else {
+            self.floating_bar_active = false;
+            FloatingBarMode::Hidden
+        };
+
+        let ctx_scale = ctx.pixels_per_point().max(1.0);
+        let (monitor_rect, scale) = if let Some(m) = self.monitors.get(self.selected_monitor) {
+            let s = if m.scale.is_finite() && m.scale > 0.5 {
+                m.scale
+            } else {
+                ctx_scale
+            };
+            ((m.x, m.y, m.width as i32, m.height as i32), s)
+        } else {
+            ((0, 0, 1920, 1080), ctx_scale)
+        };
+
+        self.floating_bar.update(FloatingBarState {
+            mode,
+            dark_mode: self.settings.dark_mode,
+            accent: self.settings.accent,
+            scale,
+            monitor_rect,
+        });
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -1533,11 +1706,16 @@ impl CaptureApp {
                             self.platform.set_recording_state(true, false);
                             if self.auto_collapse_on_record {
                                 self.hidden_for_record = true;
+                                if FloatingRecordBar::is_supported() {
+                                    self.floating_bar_active = true;
+                                }
                                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                             }
                             self.set_status(format!("Đang quay: {out_display}"));
                         }
                         Err(e) => {
+                            self.floating_bar_active = false;
+                            self.floating_bar.hide();
                             if self.hidden_for_record {
                                 self.hidden_for_record = false;
                                 ctx.send_viewport_cmd(ViewportCommand::Visible(true));
@@ -1554,22 +1732,32 @@ impl CaptureApp {
                     self.stopping_record = false;
                     self.platform.set_recording_state(false, false);
                     self.last_record_stats = recorder::RecordStats::default();
+                    self.last_webcam_frame_sig = None;
                     if self.webcam_preview.is_none() {
                         self.webcam_preview_tex = None;
                         self.webcam_bubble_float = false;
-                    }
-                    if self.hidden_for_record {
-                        self.hidden_for_record = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                     match res {
                         Ok(path) => {
                             self.history_loaded = false;
                             self.last_recorded_video = Some(path.clone());
                             self.set_status(format!("Đã lưu video: {}", path.display()));
+                            if !(self.floating_bar_active && FloatingRecordBar::is_supported())
+                                && self.hidden_for_record
+                            {
+                                self.hidden_for_record = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            }
                         }
                         Err(e) => {
+                            self.floating_bar_active = false;
+                            self.floating_bar.hide();
+                            if self.hidden_for_record {
+                                self.hidden_for_record = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                            }
                             if self.compact_bar {
                                 self.exit_compact_bar(ctx);
                             }
@@ -1616,6 +1804,9 @@ impl CaptureApp {
         for cmd in self.platform.poll() {
             self.handle_command(ctx, cmd);
         }
+        for action in self.floating_bar.poll_actions() {
+            self.handle_floating_bar_action(ctx, action);
+        }
         if !self.starting_record
             && let Some((deadline, _)) = &self.pending_record
             && Instant::now() >= *deadline
@@ -1623,6 +1814,7 @@ impl CaptureApp {
             let (_, cfg) = self.pending_record.take().unwrap();
             self.start_recording_async(ctx, cfg);
         }
+        self.sync_floating_bar(ctx);
     }
 
     fn overlay_geometry(
@@ -2470,10 +2662,10 @@ impl CaptureApp {
                 });
                 ui.checkbox(
                     &mut self.auto_collapse_on_record,
-                    "Tự ẩn ứng dụng vào khay hệ thống khi quay",
+                    "Hiện thanh điều khiển nổi phía trên khi quay (ẩn khỏi video)",
                 )
                 .on_hover_text(
-                    "Ẩn cửa sổ ứng dụng trong lúc quay để không lọt vào video. Dùng Shift+PrintScreen để dừng, Ctrl+Shift+P để tạm dừng, hoặc mở lại từ khay hệ thống.",
+                    "Thu gọn cửa sổ chính và hiển thị thanh trạng thái nổi kéo tự do ở đỉnh màn hình, hoàn toàn trong suốt khỏi video quay.",
                 );
                 if self.settings.video_format == VideoFormat::Mp4 {
                     ui.checkbox(
@@ -4693,12 +4885,14 @@ impl eframe::App for CaptureApp {
             self.unicode_hook_installed = true;
         }
         self.poll_events(&ctx);
+        let live_webcam_visible = self.webcam_bubble_float
+            || (!self.hidden_for_record && !self.compact_bar && self.page == Page::Record);
         if self.webcam_preview.is_some() {
             let (err, img) = {
                 let preview = self.webcam_preview.as_ref().unwrap();
                 (
-                    preview.error.lock().unwrap().take(),
-                    preview.latest.lock().unwrap().take(),
+                    preview.error.lock().ok().and_then(|mut g| g.take()),
+                    preview.latest.lock().ok().and_then(|mut g| g.take()),
                 )
             };
             if let Some(err) = err {
@@ -4727,26 +4921,47 @@ impl eframe::App for CaptureApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if let Some(rec) = &self.recorder
             && rec.has_webcam
+            && live_webcam_visible
         {
             if let Ok(guard) = rec.live_webcam.try_lock()
                 && let Some(img) = guard.as_ref()
             {
-                if let Some(tex) = &mut self.webcam_preview_tex {
-                    let color = ColorImage::from_rgba_unmultiplied(
-                        [img.width() as usize, img.height() as usize],
-                        img.as_raw(),
-                    );
-                    tex.set(
-                        color,
-                        TextureOptions {
-                            magnification: TextureFilter::Nearest,
-                            minification: TextureFilter::Linear,
-                            wrap_mode: egui::TextureWrapMode::ClampToEdge,
-                            mipmap_mode: Some(TextureFilter::Linear),
-                        },
-                    );
+                let raw = img.as_raw();
+                let sample = if raw.len() >= 16 {
+                    let mid = (raw.len() / 2) & !3;
+                    u64::from_le_bytes([
+                        raw[0],
+                        raw[1],
+                        raw[2],
+                        raw[3],
+                        raw[mid],
+                        raw[mid + 1],
+                        raw[raw.len() - 4],
+                        raw[raw.len() - 3],
+                    ])
                 } else {
-                    self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", img));
+                    0
+                };
+                let sig = (raw.as_ptr() as usize, img.width(), img.height(), sample);
+                if self.last_webcam_frame_sig != Some(sig) {
+                    self.last_webcam_frame_sig = Some(sig);
+                    if let Some(tex) = &mut self.webcam_preview_tex {
+                        let color = ColorImage::from_rgba_unmultiplied(
+                            [img.width() as usize, img.height() as usize],
+                            raw,
+                        );
+                        tex.set(
+                            color,
+                            TextureOptions {
+                                magnification: TextureFilter::Nearest,
+                                minification: TextureFilter::Linear,
+                                wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                                mipmap_mode: Some(TextureFilter::Linear),
+                            },
+                        );
+                    } else {
+                        self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", img));
+                    }
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -4840,46 +5055,58 @@ impl eframe::App for CaptureApp {
         }
         if self.compact_bar {
             if self.compact_bar_settle > 0 {
-                let (is_maximized, is_fullscreen, current_size, current_pos) = ui.input(|i| {
-                    let vp = i.viewport();
-                    (
-                        vp.maximized.unwrap_or(false),
-                        vp.fullscreen.unwrap_or(false),
-                        vp.inner_rect.map(|r| r.size()),
-                        vp.outer_rect.map(|r| r.min),
-                    )
-                });
-                let (target_size, target_pos) = self.compact_bar_geometry(&ctx);
-                let size_mismatch = current_size.is_none_or(|s| {
-                    (s.x - target_size.x).abs() > 4.0 || (s.y - target_size.y).abs() > 4.0
-                });
-                let pos_mismatch = current_pos.is_none_or(|p| {
-                    (p.x - target_pos.x).abs() > 8.0 || (p.y - target_pos.y).abs() > 8.0
-                });
-
-                if is_maximized || is_fullscreen {
-                    if self.compact_bar_settle > 4 {
-                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
-                        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
-                            560.0, 44.0,
-                        )));
-                    } else {
-                        self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
-                    }
-                    self.compact_bar_settle -= 1;
-                    ctx.request_repaint_after(Duration::from_millis(30));
-                } else if size_mismatch || pos_mismatch {
-                    self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
-                    self.compact_bar_settle -= 1;
-                    ctx.request_repaint_after(Duration::from_millis(30));
-                } else {
+                if ui.input(|i| i.pointer.any_down()) {
+                    // User started interacting/dragging: stop settling immediately so we never snap back.
                     self.compact_bar_settle = 0;
+                } else {
+                    let (is_maximized, is_fullscreen, current_size, current_pos) = ui.input(|i| {
+                        let vp = i.viewport();
+                        (
+                            vp.maximized.unwrap_or(false),
+                            vp.fullscreen.unwrap_or(false),
+                            vp.inner_rect.map(|r| r.size()),
+                            vp.outer_rect.map(|r| r.min),
+                        )
+                    });
+                    let (target_size, target_pos) = self.compact_bar_geometry(&ctx);
+                    let size_mismatch = current_size.is_none_or(|s| {
+                        (s.x - target_size.x).abs() > 4.0 || (s.y - target_size.y).abs() > 4.0
+                    });
+                    let pos_mismatch = current_pos.is_none_or(|p| {
+                        (p.x - target_pos.x).abs() > 8.0 || (p.y - target_pos.y).abs() > 8.0
+                    });
+
+                    if is_maximized || is_fullscreen {
+                        if self.compact_bar_settle > 4 {
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                                560.0, 44.0,
+                            )));
+                        } else {
+                            self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
+                        }
+                        self.compact_bar_settle -= 1;
+                        ctx.request_repaint_after(Duration::from_millis(30));
+                    } else if size_mismatch || pos_mismatch {
+                        self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
+                        self.compact_bar_settle -= 1;
+                        ctx.request_repaint_after(Duration::from_millis(30));
+                    } else {
+                        self.compact_bar_settle = 0;
+                    }
                 }
+            } else if let Some(pos) = ui.input(|i| i.viewport().outer_rect.map(|r| r.min)) {
+                self.compact_bar_user_pos = Some(pos);
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.compact_bar_ui(ui));
+            return;
+        }
+        if self.hidden_for_record {
+            // Main studio window is hidden during recording (or post-recording floating bar);
+            // skip expensive Ant Design panel layout while invisible.
             return;
         }
 

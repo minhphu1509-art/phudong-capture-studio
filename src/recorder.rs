@@ -61,9 +61,13 @@ pub struct RecorderHandle {
     thread: Option<std::thread::JoinHandle<Result<PathBuf>>>,
 }
 
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl RecorderHandle {
     pub fn elapsed(&self) -> Duration {
-        let paused = *self.paused_total.lock().unwrap()
+        let paused = *lock_or_recover(&self.paused_total)
             + self.pause_started.map(|t| t.elapsed()).unwrap_or_default();
         self.started.elapsed().saturating_sub(paused)
     }
@@ -85,7 +89,7 @@ impl RecorderHandle {
         }
         if self.is_paused() {
             if let Some(t) = self.pause_started.take() {
-                *self.paused_total.lock().unwrap() += t.elapsed();
+                *lock_or_recover(&self.paused_total) += t.elapsed();
             }
             self.paused.store(false, Ordering::Relaxed);
         } else {
@@ -279,6 +283,12 @@ pub fn list_dshow_devices(configured: &str) -> Result<(Vec<String>, Vec<String>)
 }
 
 fn draw_cursor_highlight(raw: &mut [u8], width: u32, height: u32, cx: i32, cy: i32) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || raw.len() < expected {
+        return;
+    }
     let r = 26i32;
     let pad = r + 4;
     let x0 = (cx - pad).max(0);
@@ -332,6 +342,12 @@ fn draw_click_ripple(
     progress: f32,
     color: [u8; 3],
 ) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if width == 0 || height == 0 || raw.len() < expected {
+        return;
+    }
     let radius = 10.0 + progress * 36.0;
     let fade = (1.0 - progress).clamp(0.0, 1.0);
     let r_i = radius.ceil() as i32 + 4;
@@ -541,79 +557,338 @@ fn composite_webcam(
     }
 }
 
-fn draw_keystroke_hud(raw: &mut [u8], width: u32, height: u32, label: &str) {
-    if label.is_empty() || width < 120 || height < 80 {
+#[derive(Default)]
+struct KeystrokeHudCache {
+    label: String,
+    frame_width: u32,
+    pill: Option<RgbaImage>,
+}
+
+impl KeystrokeHudCache {
+    fn render(&mut self, label: &str, frame_width: u32) -> Option<&RgbaImage> {
+        if label.is_empty() || frame_width < 120 {
+            return None;
+        }
+        if self.pill.is_none() || self.label != label || self.frame_width != frame_width {
+            let font_size = 24.0f32;
+            let tw = crate::effects::text_width(label, font_size, true);
+            let pill_w = (tw + 36.0).min(frame_width as f32 - 32.0).max(1.0);
+            let pill_h = 44.0f32;
+            let bw = pill_w.ceil() as u32;
+            let bh = pill_h.ceil() as u32;
+            let radius = 12.0f32;
+            let cx = pill_w * 0.5;
+            let cy = pill_h * 0.5;
+
+            let mut pill = RgbaImage::new(bw, bh);
+            for y in 0..bh {
+                for x in 0..bw {
+                    let qx = (x as f32 + 0.5 - cx).abs() - (pill_w * 0.5 - radius);
+                    let qy = (y as f32 + 0.5 - cy).abs() - (pill_h * 0.5 - radius);
+                    let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        let a = (cov * 0.82 * 255.0).round().clamp(0.0, 255.0) as u8;
+                        pill.put_pixel(x, y, image::Rgba([20, 24, 32, a]));
+                    }
+                }
+            }
+            crate::effects::draw_text(
+                &mut pill,
+                (bw as f32 - tw) * 0.5,
+                (bh as f32 - font_size) * 0.42,
+                label,
+                font_size,
+                image::Rgba([255, 255, 255, 255]),
+                true,
+            );
+            self.label.clear();
+            self.label.push_str(label);
+            self.frame_width = frame_width;
+            self.pill = Some(pill);
+        }
+        self.pill.as_ref()
+    }
+}
+
+fn composite_keystroke_hud(
+    raw: &mut [u8],
+    width: u32,
+    height: u32,
+    cache: &mut KeystrokeHudCache,
+    label: &str,
+) {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if label.is_empty() || width < 120 || height < 80 || raw.len() < expected {
         return;
     }
-    let font_size = 24.0f32;
-    let tw = crate::effects::text_width(label, font_size, true);
-    let pill_w = (tw + 36.0).min(width as f32 - 32.0);
-    let pill_h = 44.0f32;
-    let x0 = ((width as f32 - pill_w) * 0.5).max(8.0);
-    let y0 = (height as f32 - pill_h - 32.0).max(8.0);
-    let radius = 12.0f32;
-    let cx = x0 + pill_w * 0.5;
-    let cy = y0 + pill_h * 0.5;
-
-    let ix0 = x0.floor().max(0.0) as u32;
-    let iy0 = y0.floor().max(0.0) as u32;
-    let ix1 = (x0 + pill_w).ceil().min(width as f32) as u32;
-    let iy1 = (y0 + pill_h).ceil().min(height as f32) as u32;
-    for y in iy0..iy1 {
-        for x in ix0..ix1 {
-            let qx = (x as f32 + 0.5 - cx).abs() - (pill_w * 0.5 - radius);
-            let qy = (y as f32 + 0.5 - cy).abs() - (pill_h * 0.5 - radius);
-            let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
-            let cov = (0.5 - d).clamp(0.0, 1.0);
-            if cov > 0.01 {
-                let a = cov * 0.82;
-                let idx = ((y * width + x) * 4) as usize;
-                for i in 0..3 {
-                    let bg = [20.0, 24.0, 32.0][i];
-                    raw[idx + i] = (bg * a + raw[idx + i] as f32 * (1.0 - a)).round() as u8;
-                }
-                raw[idx + 3] = 255;
+    let Some(pill) = cache.render(label, width) else {
+        return;
+    };
+    let pw = pill.width();
+    let ph = pill.height();
+    let ix0 = ((width.saturating_sub(pw)) / 2).max(8);
+    let iy0 = height.saturating_sub(ph + 32).max(8);
+    let max_x = width.saturating_sub(ix0).min(pw);
+    let max_y = height.saturating_sub(iy0).min(ph);
+    let pill_raw = pill.as_raw();
+    let pill_stride = pw as usize * 4;
+    let dst_stride = width as usize * 4;
+    for y in 0..max_y as usize {
+        let src_row = y * pill_stride;
+        let dst_row = (iy0 as usize + y) * dst_stride;
+        for x in 0..max_x as usize {
+            let si = src_row + x * 4;
+            let a = pill_raw[si + 3] as u32;
+            if a == 0 {
+                continue;
             }
-        }
-    }
-    // Render crisp white text into a small RgbaImage strip and composite.
-    let bw = ix1.saturating_sub(ix0).max(1);
-    let bh = iy1.saturating_sub(iy0).max(1);
-    let mut patch = RgbaImage::new(bw, bh);
-    for y in 0..bh {
-        for x in 0..bw {
-            let idx = (((iy0 + y) * width + (ix0 + x)) * 4) as usize;
-            patch.put_pixel(
-                x,
-                y,
-                image::Rgba([raw[idx], raw[idx + 1], raw[idx + 2], 255]),
-            );
-        }
-    }
-    crate::effects::draw_text(
-        &mut patch,
-        (bw as f32 - tw) * 0.5,
-        (bh as f32 - font_size) * 0.42,
-        label,
-        font_size,
-        image::Rgba([255, 255, 255, 255]),
-        true,
-    );
-    for y in 0..bh {
-        for x in 0..bw {
-            let p = patch.get_pixel(x, y);
-            let idx = (((iy0 + y) * width + (ix0 + x)) * 4) as usize;
-            raw[idx] = p[0];
-            raw[idx + 1] = p[1];
-            raw[idx + 2] = p[2];
-            raw[idx + 3] = 255;
+            let di = dst_row + (ix0 as usize + x) * 4;
+            if a == 255 {
+                raw[di] = pill_raw[si];
+                raw[di + 1] = pill_raw[si + 1];
+                raw[di + 2] = pill_raw[si + 2];
+                raw[di + 3] = 255;
+            } else {
+                let inv = 255 - a;
+                raw[di] = ((pill_raw[si] as u32 * a + raw[di] as u32 * inv + 127) / 255) as u8;
+                raw[di + 1] =
+                    ((pill_raw[si + 1] as u32 * a + raw[di + 1] as u32 * inv + 127) / 255) as u8;
+                raw[di + 2] =
+                    ((pill_raw[si + 2] as u32 * a + raw[di + 2] as u32 * inv + 127) / 255) as u8;
+                raw[di + 3] = 255;
+            }
         }
     }
 }
 
-fn apply_smooth_zoom(
+const AUTO_ZOOM_TARGET: f32 = 1.38;
+const AUTO_ZOOM_IN_SMOOTH_TIME: f32 = 0.45;
+const AUTO_ZOOM_OUT_SMOOTH_TIME: f32 = 0.65;
+const AUTO_ZOOM_MAX_ZOOM_SPEED: f32 = 1.2;
+const AUTO_ZOOM_PAN_SMOOTH_TIME: f32 = 0.38;
+const AUTO_ZOOM_HOLD_SECS: f32 = 3.0;
+const AUTO_ZOOM_MOVE_EXTEND_SECS: f32 = 1.5;
+const AUTO_ZOOM_DEADZONE_RATIO: f32 = 0.22;
+const AUTO_ZOOM_BYPASS_EPSILON: f32 = 1.001;
+
+/// Frame-rate-independent critically-damped spring (C1 smooth S-curve, zero overshoot,
+/// explicit max speed cap) to avoid harsh 1st-order snap impulses and eye strain.
+fn smooth_damp(
+    current: f32,
+    target: f32,
+    velocity: &mut f32,
+    smooth_time: f32,
+    max_speed: f32,
+    dt: f32,
+) -> f32 {
+    if dt <= 0.0 || !dt.is_finite() {
+        return current;
+    }
+    let smooth_time = smooth_time.max(0.0001);
+    let omega = 2.0 / smooth_time;
+    let x = omega * dt;
+    let exp = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
+
+    let mut change = current - target;
+    let original_to = target;
+
+    let max_change = max_speed * smooth_time;
+    change = change.clamp(-max_change, max_change);
+    let clamped_target = current - change;
+
+    let temp = (*velocity + omega * change) * dt;
+    *velocity = (*velocity - omega * temp) * exp;
+    let mut output = clamped_target + (change + temp) * exp;
+
+    if (original_to - current > 0.0) == (output > original_to) {
+        output = original_to;
+        *velocity = (output - original_to) / dt;
+    }
+    output
+}
+
+struct AutoZoomController {
+    width: f32,
+    height: f32,
+    zoom: f32,
+    zoom_vel: f32,
+    cx: f32,
+    cy: f32,
+    vx: f32,
+    vy: f32,
+    target_cx: f32,
+    target_cy: f32,
+    hold_remaining: f32,
+}
+
+impl AutoZoomController {
+    fn new(width: u32, height: u32) -> Self {
+        let w = width.max(1) as f32;
+        let h = height.max(1) as f32;
+        Self {
+            width: w,
+            height: h,
+            zoom: 1.0,
+            zoom_vel: 0.0,
+            cx: w * 0.5,
+            cy: h * 0.5,
+            vx: 0.0,
+            vy: 0.0,
+            target_cx: w * 0.5,
+            target_cy: h * 0.5,
+            hold_remaining: 0.0,
+        }
+    }
+
+    fn clamp_target_center(&self, x: f32, y: f32) -> (f32, f32) {
+        let vw = (self.width / AUTO_ZOOM_TARGET).min(self.width);
+        let vh = (self.height / AUTO_ZOOM_TARGET).min(self.height);
+        let half_w = vw * 0.5;
+        let half_h = vh * 0.5;
+        (
+            x.clamp(half_w, (self.width - half_w).max(half_w)),
+            y.clamp(half_h, (self.height - half_h).max(half_h)),
+        )
+    }
+
+    fn deadzone_extents(&self) -> (f32, f32) {
+        let vw = self.width / AUTO_ZOOM_TARGET;
+        let vh = self.height / AUTO_ZOOM_TARGET;
+        (vw * AUTO_ZOOM_DEADZONE_RATIO, vh * AUTO_ZOOM_DEADZONE_RATIO)
+    }
+
+    fn on_click(&mut self, x: f32, y: f32) {
+        let px = x.clamp(0.0, self.width);
+        let py = y.clamp(0.0, self.height);
+        let already_engaged = self.hold_remaining > 0.0 || self.zoom > AUTO_ZOOM_BYPASS_EPSILON;
+        if already_engaged {
+            let (dz_x, dz_y) = self.deadzone_extents();
+            if (px - self.target_cx).abs() > dz_x || (py - self.target_cy).abs() > dz_y {
+                let (nx, ny) = self.clamp_target_center(px, py);
+                self.target_cx = nx;
+                self.target_cy = ny;
+            }
+        } else {
+            let (nx, ny) = self.clamp_target_center(px, py);
+            self.target_cx = nx;
+            self.target_cy = ny;
+        }
+        self.hold_remaining = AUTO_ZOOM_HOLD_SECS;
+    }
+
+    fn on_cursor_move(&mut self, x: f32, y: f32) {
+        if self.hold_remaining <= 0.0 {
+            return;
+        }
+        let px = x.clamp(0.0, self.width);
+        let py = y.clamp(0.0, self.height);
+        let (dz_x, dz_y) = self.deadzone_extents();
+        let dx = px - self.target_cx;
+        let dy = py - self.target_cy;
+        let mut moved = false;
+        let mut nx = self.target_cx;
+        let mut ny = self.target_cy;
+        if dx > dz_x {
+            nx += dx - dz_x;
+            moved = true;
+        } else if dx < -dz_x {
+            nx += dx + dz_x;
+            moved = true;
+        }
+        if dy > dz_y {
+            ny += dy - dz_y;
+            moved = true;
+        } else if dy < -dz_y {
+            ny += dy + dz_y;
+            moved = true;
+        }
+        if moved {
+            let (cx, cy) = self.clamp_target_center(nx, ny);
+            self.target_cx = cx;
+            self.target_cy = cy;
+            self.hold_remaining = self.hold_remaining.max(AUTO_ZOOM_MOVE_EXTEND_SECS);
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> (f32, f32, f32) {
+        let dt = dt.clamp(0.0, 0.1);
+        if self.hold_remaining > 0.0 {
+            self.hold_remaining = (self.hold_remaining - dt).max(0.0);
+        }
+        let (tz, tx, ty, z_smooth) = if self.hold_remaining > 0.0 {
+            (
+                AUTO_ZOOM_TARGET,
+                self.target_cx,
+                self.target_cy,
+                AUTO_ZOOM_IN_SMOOTH_TIME,
+            )
+        } else {
+            (
+                1.0,
+                self.width * 0.5,
+                self.height * 0.5,
+                AUTO_ZOOM_OUT_SMOOTH_TIME,
+            )
+        };
+        let max_pan_speed = 0.85 * self.width.max(self.height).max(1.0);
+        self.zoom = smooth_damp(
+            self.zoom,
+            tz,
+            &mut self.zoom_vel,
+            z_smooth,
+            AUTO_ZOOM_MAX_ZOOM_SPEED,
+            dt,
+        )
+        .clamp(1.0, AUTO_ZOOM_TARGET);
+        self.cx = smooth_damp(
+            self.cx,
+            tx,
+            &mut self.vx,
+            AUTO_ZOOM_PAN_SMOOTH_TIME,
+            max_pan_speed,
+            dt,
+        );
+        self.cy = smooth_damp(
+            self.cy,
+            ty,
+            &mut self.vy,
+            AUTO_ZOOM_PAN_SMOOTH_TIME,
+            max_pan_speed,
+            dt,
+        );
+        if tz <= 1.0 && self.zoom <= AUTO_ZOOM_BYPASS_EPSILON {
+            self.zoom = 1.0;
+            self.zoom_vel = 0.0;
+        }
+        (self.zoom, self.cx, self.cy)
+    }
+
+    fn is_active(&self) -> bool {
+        self.zoom > AUTO_ZOOM_BYPASS_EPSILON
+    }
+
+    fn map_point(&self, px: i32, py: i32) -> (i32, i32) {
+        if !self.is_active() {
+            return (px, py);
+        }
+        let vw = (self.width / self.zoom).max(2.0);
+        let vh = (self.height / self.zoom).max(2.0);
+        let left = (self.cx - vw * 0.5).clamp(0.0, (self.width - vw).max(0.0));
+        let top = (self.cy - vh * 0.5).clamp(0.0, (self.height - vh).max(0.0));
+        (
+            ((px as f32 - left) * self.zoom).round() as i32,
+            ((py as f32 - top) * self.zoom).round() as i32,
+        )
+    }
+}
+
+fn apply_smooth_zoom_with_lut(
     src: &[u8],
     dst: &mut Vec<u8>,
+    x_lut: &mut Vec<(usize, usize, u32)>,
     width: u32,
     height: u32,
     zoom: f32,
@@ -622,10 +897,12 @@ fn apply_smooth_zoom(
 ) {
     let w = width as usize;
     let h = height as usize;
-    dst.resize(w * h * 4, 255);
-    if w == 0 || h == 0 {
+    let expected = w.saturating_mul(h).saturating_mul(4);
+    if w == 0 || h == 0 || src.len() < expected {
         return;
     }
+    dst.resize(expected, 255);
+    let zoom = zoom.max(1.0);
     let vw = (width as f32 / zoom).max(2.0);
     let vh = (height as f32 / zoom).max(2.0);
     let left = (cx - vw * 0.5).clamp(0.0, (width as f32 - vw).max(0.0));
@@ -634,23 +911,28 @@ fn apply_smooth_zoom(
     let sy = vh / height as f32;
     let max_x = width - 1;
     let max_y = height - 1;
+    let max_xf = max_x as f32;
+    let max_yf = max_y as f32;
 
-    // Precompute horizontal sample offsets and 8-bit fixed-point weights once per frame.
-    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(w);
+    // Precompute horizontal sample offsets and 8-bit fixed-point weights, reusing x_lut across frames.
+    x_lut.clear();
+    if x_lut.capacity() < w {
+        x_lut.reserve(w - x_lut.capacity());
+    }
     for x in 0..width {
-        let fx = left + x as f32 * sx;
+        let fx = (left + (x as f32 + 0.5) * sx - 0.5).clamp(0.0, max_xf);
         let x0 = (fx as u32).min(max_x);
         let x1 = (x0 + 1).min(max_x);
-        let wx = ((fx - x0 as f32) * 256.0) as u32;
+        let wx = ((fx - x0 as f32) * 256.0).round().clamp(0.0, 256.0) as u32;
         x_lut.push(((x0 as usize) * 4, (x1 as usize) * 4, wx));
     }
 
     let stride = w * 4;
     for y in 0..height {
-        let fy = top + y as f32 * sy;
+        let fy = (top + (y as f32 + 0.5) * sy - 0.5).clamp(0.0, max_yf);
         let y0 = (fy as u32).min(max_y);
         let y1 = (y0 + 1).min(max_y);
-        let wy = ((fy - y0 as f32) * 256.0) as u32;
+        let wy = ((fy - y0 as f32) * 256.0).round().clamp(0.0, 256.0) as u32;
         let iwy = 256 - wy;
         let row0 = &src[(y0 as usize) * stride..(y0 as usize + 1) * stride];
         let row1 = &src[(y1 as usize) * stride..(y1 as usize + 1) * stride];
@@ -673,6 +955,29 @@ fn apply_smooth_zoom(
             drow[di + 3] = 255;
         }
     }
+}
+
+#[cfg(test)]
+fn apply_smooth_zoom(
+    src: &[u8],
+    dst: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    zoom: f32,
+    cx: f32,
+    cy: f32,
+) {
+    let mut x_lut = Vec::new();
+    apply_smooth_zoom_with_lut(src, dst, &mut x_lut, width, height, zoom, cx, cy);
+}
+
+#[cfg(target_os = "windows")]
+fn poll_cursor_pos() -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok()? };
+    Some((pt.x, pt.y))
 }
 
 #[cfg(target_os = "windows")]
@@ -1182,7 +1487,7 @@ fn record_loop(
             }
         }
         {
-            let mut s = stats.lock().unwrap();
+            let mut s = lock_or_recover(&stats);
             s.width = width;
             s.height = height;
         }
@@ -1233,6 +1538,8 @@ fn record_loop(
         });
 
         let frame_duration = Duration::from_secs_f64(1.0 / cfg.fps.max(1) as f64);
+        let frame_dt = frame_duration.as_secs_f32();
+        #[cfg(not(target_os = "windows"))]
         let mut enigo = enigo::Enigo::new(&enigo::Settings::default()).ok();
         let region_offset = cfg
             .region
@@ -1243,11 +1550,11 @@ fn record_loop(
         let mut prev_buttons = (false, false);
         let mut ripples: Vec<(i32, i32, Instant, [u8; 3])> = Vec::new();
         let mut laser_points: Vec<(i32, i32, Instant)> = Vec::new();
+        let mut laser_mapped: Vec<(f32, f32, f32)> = Vec::with_capacity(64);
         let mut hud_key: Option<(String, Instant)> = None;
-        let mut cur_zoom = 1.0f32;
-        let mut zoom_cx = width as f32 * 0.5;
-        let mut zoom_cy = height as f32 * 0.5;
-        let mut zoom_target: Option<(f32, f32, Instant)> = None;
+        let mut hud_cache = KeystrokeHudCache::default();
+        let mut auto_zoom = AutoZoomController::new(width, height);
+        let mut zoom_x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(width as usize);
         let mut write_failed = false;
         while !stop.load(Ordering::Relaxed) {
             if paused.load(Ordering::Relaxed) {
@@ -1260,7 +1567,7 @@ fn record_loop(
                 continue;
             }
             if let Some(t) = pause_begin.take() {
-                *paused_total.lock().unwrap() += t.elapsed();
+                *lock_or_recover(&paused_total) += t.elapsed();
                 slot_start = Instant::now();
             }
             if writer_failed.load(Ordering::Relaxed) {
@@ -1286,7 +1593,7 @@ fn record_loop(
                         #[cfg(any(target_os = "windows", target_os = "macos"))]
                         {
                             let _ = f;
-                            stats.lock().unwrap().dropped += 1;
+                            lock_or_recover(&stats).dropped += 1;
                         }
                     }
                     Err(_) => break,
@@ -1304,16 +1611,23 @@ fn record_loop(
                 .try_recv()
                 .unwrap_or_else(|_| Vec::with_capacity(latest.len()));
             if needs_overlay {
-                let mut cursor_pos: Option<(i32, i32)> = None;
-                if let Some(e) = enigo.as_mut() {
-                    use enigo::Mouse;
-                    if let Ok((mx, my)) = e.location() {
-                        cursor_pos = Some((
-                            mx - cfg.monitor_origin.0 - region_offset.0,
-                            my - cfg.monitor_origin.1 - region_offset.1,
-                        ));
+                let raw_cursor = {
+                    #[cfg(target_os = "windows")]
+                    {
+                        poll_cursor_pos()
                     }
-                }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        use enigo::Mouse;
+                        enigo.as_mut().and_then(|e| e.location().ok())
+                    }
+                };
+                let cursor_pos = raw_cursor.map(|(mx, my)| {
+                    (
+                        mx - cfg.monitor_origin.0 - region_offset.0,
+                        my - cfg.monitor_origin.1 - region_offset.1,
+                    )
+                });
                 if cfg.click_ripple || cfg.auto_zoom {
                     let buttons = poll_mouse_buttons();
                     if let Some((cx, cy)) = cursor_pos {
@@ -1322,12 +1636,10 @@ fn record_loop(
                                 ripples.push((cx, cy, Instant::now(), [22, 119, 255]));
                             }
                             if cfg.auto_zoom {
-                                zoom_target = Some((
-                                    cx as f32,
-                                    cy as f32,
-                                    Instant::now() + Duration::from_millis(1800),
-                                ));
+                                auto_zoom.on_click(cx as f32, cy as f32);
                             }
+                        } else if cfg.auto_zoom {
+                            auto_zoom.on_cursor_move(cx as f32, cy as f32);
                         }
                         if buttons.1 && !prev_buttons.1 && cfg.click_ripple {
                             ripples.push((cx, cy, Instant::now(), [255, 77, 79]));
@@ -1340,19 +1652,16 @@ fn record_loop(
                 {
                     hud_key = Some((label, Instant::now() + Duration::from_millis(1200)));
                 }
-                if cfg.auto_zoom {
-                    let (tz, tx, ty) = match zoom_target {
-                        Some((tx, ty, until)) if Instant::now() < until => (1.65f32, tx, ty),
-                        _ => (1.0f32, width as f32 * 0.5, height as f32 * 0.5),
-                    };
-                    cur_zoom += (tz - cur_zoom) * 0.14;
-                    zoom_cx += (tx - zoom_cx) * 0.16;
-                    zoom_cy += (ty - zoom_cy) * 0.16;
-                }
-                if cfg.auto_zoom && cur_zoom > 1.01 {
-                    apply_smooth_zoom(
+                let (cur_zoom, zoom_cx, zoom_cy) = if cfg.auto_zoom {
+                    auto_zoom.step(frame_dt)
+                } else {
+                    (1.0, width as f32 * 0.5, height as f32 * 0.5)
+                };
+                if cfg.auto_zoom && auto_zoom.is_active() {
+                    apply_smooth_zoom_with_lut(
                         &latest,
                         &mut out_buf,
+                        &mut zoom_x_lut,
                         width,
                         height,
                         cur_zoom,
@@ -1364,15 +1673,8 @@ fn record_loop(
                     out_buf.extend_from_slice(&latest);
                 }
                 let map_pt = |px: i32, py: i32| -> (i32, i32) {
-                    if cfg.auto_zoom && cur_zoom > 1.01 {
-                        let vw = width as f32 / cur_zoom;
-                        let vh = height as f32 / cur_zoom;
-                        let left = (zoom_cx - vw * 0.5).clamp(0.0, (width as f32 - vw).max(0.0));
-                        let top = (zoom_cy - vh * 0.5).clamp(0.0, (height as f32 - vh).max(0.0));
-                        (
-                            ((px as f32 - left) * cur_zoom).round() as i32,
-                            ((py as f32 - top) * cur_zoom).round() as i32,
-                        )
+                    if cfg.auto_zoom {
+                        auto_zoom.map_point(px, py)
                     } else {
                         (px, py)
                     }
@@ -1396,7 +1698,7 @@ fn record_loop(
                     && let Some((ref label, until)) = hud_key
                 {
                     if Instant::now() < until {
-                        draw_keystroke_hud(&mut out_buf, width, height, label);
+                        composite_keystroke_hud(&mut out_buf, width, height, &mut hud_cache, label);
                     } else {
                         hud_key = None;
                     }
@@ -1410,16 +1712,14 @@ fn record_loop(
                         laser_points.push((cx, cy, now));
                     }
                     if !laser_points.is_empty() {
-                        let mapped: Vec<(f32, f32, f32)> = laser_points
-                            .iter()
-                            .map(|&(px, py, t)| {
-                                let (mx, my) = map_pt(px, py);
-                                let age = now.duration_since(t).as_secs_f32();
-                                let life = (1.0 - age / 0.45).clamp(0.0, 1.0);
-                                (mx as f32, my as f32, life)
-                            })
-                            .collect();
-                        draw_laser_trail(&mut out_buf, width, height, &mapped);
+                        laser_mapped.clear();
+                        for &(px, py, t) in &laser_points {
+                            let (mx, my) = map_pt(px, py);
+                            let age = now.duration_since(t).as_secs_f32();
+                            let life = (1.0 - age / 0.45).clamp(0.0, 1.0);
+                            laser_mapped.push((mx as f32, my as f32, life));
+                        }
+                        draw_laser_trail(&mut out_buf, width, height, &laser_mapped);
                     }
                 }
                 if webcam_handle.is_some()
@@ -1436,14 +1736,14 @@ fn record_loop(
                 write_failed = true;
                 break;
             }
-            stats.lock().unwrap().frames += 1;
+            lock_or_recover(&stats).frames += 1;
             slot_start += frame_duration;
             let now = Instant::now();
             if slot_start > now {
                 sleep_until_precise(slot_start);
             } else if now - slot_start > frame_duration * 4 {
                 // Fell badly behind; resync instead of bursting duplicate frames.
-                stats.lock().unwrap().dropped +=
+                lock_or_recover(&stats).dropped +=
                     ((now - slot_start).as_secs_f64() / frame_duration.as_secs_f64()) as u64;
                 slot_start = now;
             }
@@ -1558,7 +1858,7 @@ fn record_webcam_only_loop(
         })
     });
     {
-        let mut s = stats.lock().unwrap();
+        let mut s = lock_or_recover(&stats);
         s.width = 1280;
         s.height = 720;
     }
@@ -1569,7 +1869,7 @@ fn record_webcam_only_loop(
         }
         std::thread::sleep(Duration::from_millis(100));
         ticks += 1;
-        stats.lock().unwrap().frames = ticks * cfg.fps.max(1) as u64 / 10;
+        lock_or_recover(&stats).frames = ticks * cfg.fps.max(1) as u64 / 10;
     }
     // Gracefully signal FFmpeg to finalize the file (`q` on stdin).
     if let Some(mut s) = stdin.take() {
@@ -1664,7 +1964,7 @@ impl WebcamPreviewHandle {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
             let Ok(mut child) = cmd.spawn() else {
-                *error2.lock().unwrap() = Some("Không khởi động được luồng xem trước Webcam".into());
+                *lock_or_recover(&error2) = Some("Không khởi động được luồng xem trước Webcam".into());
                 return;
             };
             let Some(mut stdout) = child.stdout.take() else {
@@ -1684,42 +1984,62 @@ impl WebcamPreviewHandle {
                 let _ = child.wait();
                 return;
             }
-            *child2.lock().unwrap() = Some(child);
+            *lock_or_recover(&child2) = Some(child);
             let frame_bytes = (size * size * 4) as usize;
-            let mut buf = vec![0u8; frame_bytes];
-            let half = size as f32 / 2.0;
-            let r_outer = half - 1.0;
-            let r_inner = r_outer - 3.5;
-            let mut read_failed = false;
-            while !stop2.load(Ordering::Relaxed) {
-                if stdout.read_exact(&mut buf).is_err() {
-                    read_failed = true;
-                    break;
-                }
-                let mut frame = buf.clone();
-                if round {
-                    for y in 0..size {
-                        for x in 0..size {
-                            let dx = x as f32 + 0.5 - half;
-                            let dy = y as f32 + 0.5 - half;
-                            let d = (dx * dx + dy * dy).sqrt();
-                            let idx = ((y * size + x) * 4) as usize;
-                            if d > r_outer {
-                                frame[idx + 3] = 0;
-                            } else if border && d >= r_inner {
-                                frame[idx] = 22;
-                                frame[idx + 1] = 119;
-                                frame[idx + 2] = 255;
-                                frame[idx + 3] = 255;
-                            }
+            let mask: Option<Vec<u8>> = if round {
+                let half = size as f32 * 0.5;
+                let r_outer = half - 1.0;
+                let r_inner = r_outer - 3.5;
+                let mut m = Vec::with_capacity((size * size) as usize);
+                for y in 0..size {
+                    let dy = y as f32 + 0.5 - half;
+                    let dy2 = dy * dy;
+                    for x in 0..size {
+                        let dx = x as f32 + 0.5 - half;
+                        let d = (dx * dx + dy2).sqrt();
+                        if d > r_outer {
+                            m.push(0);
+                        } else if border && d >= r_inner {
+                            m.push(2);
+                        } else {
+                            m.push(1);
                         }
                     }
                 }
-                if let Some(img) = RgbaImage::from_raw(size, size, frame) {
-                    *latest2.lock().unwrap() = Some(img);
+                Some(m)
+            } else {
+                None
+            };
+            let mut next_buf = vec![0u8; frame_bytes];
+            let mut read_failed = false;
+            while !stop2.load(Ordering::Relaxed) {
+                if stdout.read_exact(&mut next_buf).is_err() {
+                    read_failed = true;
+                    break;
+                }
+                if let Some(ref m) = mask {
+                    for (px, &kind) in next_buf.chunks_exact_mut(4).zip(m.iter()) {
+                        if kind == 0 {
+                            px[3] = 0;
+                        } else if kind == 2 {
+                            px[0] = 22;
+                            px[1] = 119;
+                            px[2] = 255;
+                            px[3] = 255;
+                        }
+                    }
+                }
+                if let Some(img) = RgbaImage::from_raw(size, size, next_buf) {
+                    let prev = lock_or_recover(&latest2).replace(img);
+                    next_buf = prev
+                        .map(RgbaImage::into_raw)
+                        .filter(|v| v.len() == frame_bytes)
+                        .unwrap_or_else(|| vec![0u8; frame_bytes]);
+                } else {
+                    next_buf = vec![0u8; frame_bytes];
                 }
             }
-            if let Some(mut c) = child2.lock().unwrap().take() {
+            if let Some(mut c) = lock_or_recover(&child2).take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -1737,7 +2057,7 @@ impl WebcamPreviewHandle {
                 } else {
                     format!("Không mở được Webcam '{device}'")
                 };
-                *error2.lock().unwrap() = Some(msg);
+                *lock_or_recover(&error2) = Some(msg);
             }
         });
         Ok(Self {
@@ -2071,6 +2391,128 @@ mod tests {
         apply_smooth_zoom(&src, &mut dst, w, h, 1.5, 8.0, 6.0);
         assert_eq!(dst.len(), src.len());
         assert!(dst.chunks_exact(4).all(|px| px[3] == 255 && px[0] == 120));
+    }
+
+    #[test]
+    fn apply_smooth_zoom_handles_empty_or_short_src_safely() {
+        let mut dst = Vec::new();
+        apply_smooth_zoom(&[], &mut dst, 16, 12, 1.4, 8.0, 6.0);
+        assert!(dst.is_empty());
+        apply_smooth_zoom(&[0u8; 16], &mut dst, 0, 0, 1.4, 0.0, 0.0);
+        assert!(dst.is_empty());
+    }
+
+    #[test]
+    fn auto_zoom_transitions_smoothly_without_overshoot_or_abrupt_jump() {
+        let mut ctrl = AutoZoomController::new(1920, 1080);
+        ctrl.on_click(300.0, 200.0);
+        let dt = 1.0 / 60.0;
+        let max_pan_step = 0.85 * 1920.0 * dt + 1.0;
+
+        let mut prev_z = 1.0f32;
+        let mut prev_cx = 960.0f32;
+        let mut prev_cy = 540.0f32;
+        let mut first_dz = 0.0f32;
+        let mut peak_dz = 0.0f32;
+
+        for i in 0..90 {
+            let (z, cx, cy) = ctrl.step(dt);
+            let dz = z - prev_z;
+            if i == 0 {
+                first_dz = dz;
+            }
+            peak_dz = peak_dz.max(dz);
+            assert!(
+                z >= prev_z - 1e-4 && z <= AUTO_ZOOM_TARGET + 1e-4,
+                "zoom should rise monotonically without overshoot: prev={prev_z}, z={z}"
+            );
+            assert!(
+                (cx - prev_cx).abs() <= max_pan_step && (cy - prev_cy).abs() <= max_pan_step,
+                "pan step exceeded velocity cap"
+            );
+            prev_z = z;
+            prev_cx = cx;
+            prev_cy = cy;
+        }
+        assert!(
+            first_dz < peak_dz,
+            "expected gentle ease-in on frame 1 (first_dz={first_dz}, peak_dz={peak_dz})"
+        );
+        assert!(
+            (prev_z - AUTO_ZOOM_TARGET).abs() < 0.02,
+            "expected zoom near target after 1.5s, got {prev_z}"
+        );
+
+        // Hold for remaining 1.5s then let zoom ease smoothly back to 1.0.
+        for _ in 0..300 {
+            let (z, _, _) = ctrl.step(dt);
+            assert!(
+                (1.0..=AUTO_ZOOM_TARGET + 1e-4).contains(&z),
+                "zoom out of bounds: {z}"
+            );
+        }
+        assert!(!ctrl.is_active(), "expected zoom to settle back to 1.0");
+        assert!((ctrl.zoom - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn auto_zoom_is_frame_rate_independent() {
+        let mut ctrl30 = AutoZoomController::new(1920, 1080);
+        let mut ctrl60 = AutoZoomController::new(1920, 1080);
+        ctrl30.on_click(400.0, 250.0);
+        ctrl60.on_click(400.0, 250.0);
+
+        let mut s30 = (1.0, 0.0, 0.0);
+        for _ in 0..18 {
+            s30 = ctrl30.step(1.0 / 30.0);
+        }
+        let mut s60 = (1.0, 0.0, 0.0);
+        for _ in 0..36 {
+            s60 = ctrl60.step(1.0 / 60.0);
+        }
+        assert!(
+            (s30.0 - s60.0).abs() < 0.02,
+            "zoom diverged between 30fps ({}) and 60fps ({})",
+            s30.0,
+            s60.0
+        );
+        assert!(
+            (s30.1 - s60.1).abs() < 20.0 && (s30.2 - s60.2).abs() < 20.0,
+            "pan diverged between 30fps ({:?}) and 60fps ({:?})",
+            (s30.1, s30.2),
+            (s60.1, s60.2)
+        );
+    }
+
+    #[test]
+    fn auto_zoom_deadzone_ignores_micro_jitter_and_tracks_outside_edge() {
+        let mut ctrl = AutoZoomController::new(1920, 1080);
+        ctrl.on_click(960.0, 540.0);
+        for _ in 0..90 {
+            ctrl.step(1.0 / 60.0);
+        }
+        let (_, base_cx, base_cy) = ctrl.step(1.0 / 60.0);
+
+        // Micro-movements within ±40px are well inside the 22% deadzone (~306x172px).
+        for &(dx, dy) in &[(15.0, -10.0), (-35.0, 25.0), (40.0, 40.0), (-20.0, -30.0)] {
+            ctrl.on_cursor_move(960.0 + dx, 540.0 + dy);
+            let (_, cx, cy) = ctrl.step(1.0 / 60.0);
+            assert!(
+                (cx - base_cx).abs() < 0.5 && (cy - base_cy).abs() < 0.5,
+                "camera moved during deadzone micro-jitter: ({cx}, {cy}) vs ({base_cx}, {base_cy})"
+            );
+        }
+
+        // Moving well past the right deadzone edge should smoothly pull the camera right.
+        ctrl.on_cursor_move(1450.0, 540.0);
+        for _ in 0..30 {
+            ctrl.step(1.0 / 60.0);
+        }
+        let (_, new_cx, _) = ctrl.step(1.0 / 60.0);
+        assert!(
+            new_cx > base_cx + 30.0,
+            "expected camera to smoothly follow cursor past deadzone edge: {new_cx} vs {base_cx}"
+        );
     }
 
     #[test]

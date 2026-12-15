@@ -862,6 +862,1257 @@ pub use inner::Platform;
 #[cfg(target_os = "windows")]
 pub use inner::parse_hotkey;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloatingBarMode {
+    Hidden,
+    Countdown {
+        seconds_left: u64,
+    },
+    Starting,
+    Recording {
+        elapsed_secs: u64,
+        paused: bool,
+        can_pause: bool,
+        laser_on: bool,
+        has_webcam: bool,
+        webcam_float: bool,
+    },
+    Stopping,
+    Saved {
+        file_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatingBarState {
+    pub mode: FloatingBarMode,
+    pub dark_mode: bool,
+    pub accent: [u8; 3],
+    pub scale: f32,
+    /// Monitor bounds in physical pixels `(x, y, width, height)`, used only for initial placement.
+    pub monitor_rect: (i32, i32, i32, i32),
+}
+
+impl Default for FloatingBarState {
+    fn default() -> Self {
+        Self {
+            mode: FloatingBarMode::Hidden,
+            dark_mode: true,
+            accent: [22, 119, 255],
+            scale: 1.0,
+            monitor_rect: (0, 0, 1920, 1080),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatingBarAction {
+    Stop,
+    TogglePause,
+    Snapshot,
+    ToggleLaser,
+    ToggleWebcam,
+    OpenVideo,
+    OpenFolder,
+    ExpandStudio,
+    Dismiss,
+    CancelCountdown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarItemKind {
+    Badge {
+        dot: Option<[u8; 3]>,
+        bg: [u8; 3],
+        fg: [u8; 3],
+        border: [u8; 3],
+    },
+    Label {
+        fg: [u8; 3],
+    },
+    Button {
+        action: FloatingBarAction,
+        enabled: bool,
+        style: BarButtonStyle,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarButtonStyle {
+    Neutral,
+    Active,
+    Primary,
+    Danger,
+    Ghost,
+}
+
+#[derive(Debug, Clone)]
+struct BarItem {
+    rect: [i32; 4], // left, top, right, bottom
+    text: String,
+    kind: BarItemKind,
+}
+
+fn scale_px(logical: f32, scale: f32) -> i32 {
+    (logical * scale.clamp(0.75, 3.0)).round() as i32
+}
+
+fn truncate_filename(name: &str, max_chars: usize) -> String {
+    let count = name.chars().count();
+    if count <= max_chars {
+        return name.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = name.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn compute_floating_bar_layout(state: &FloatingBarState) -> (i32, i32, Vec<BarItem>) {
+    let s = state.scale.clamp(0.75, 3.0);
+    let height = scale_px(48.0, s);
+    let pad_x = scale_px(12.0, s);
+    let grip_w = scale_px(16.0, s);
+    let gap = scale_px(6.0, s);
+    let item_h = scale_px(30.0, s);
+    let top = (height - item_h) / 2;
+    let bottom = top + item_h;
+
+    let mut x = pad_x + grip_w + gap;
+    let mut items = Vec::with_capacity(8);
+
+    let (err_bg, err_fg, err_bd) = if state.dark_mode {
+        ([64, 22, 26], [255, 110, 115], [140, 38, 44])
+    } else {
+        ([255, 241, 240], [207, 19, 34], [255, 163, 158])
+    };
+    let (warn_bg, warn_fg, warn_bd) = if state.dark_mode {
+        ([64, 46, 16], [250, 195, 70], [145, 102, 24])
+    } else {
+        ([255, 251, 230], [180, 105, 0], [255, 213, 145])
+    };
+    let (ok_bg, ok_fg, ok_bd) = if state.dark_mode {
+        ([22, 56, 30], [115, 218, 130], [45, 128, 60])
+    } else {
+        ([246, 255, 237], [35, 120, 4], [183, 235, 143])
+    };
+    let (info_bg, info_fg, info_bd) = if state.dark_mode {
+        ([20, 42, 68], [105, 177, 255], [40, 92, 155])
+    } else {
+        ([230, 244, 255], [9, 88, 217], [145, 202, 255])
+    };
+    let muted_fg = if state.dark_mode {
+        [185, 192, 202]
+    } else {
+        [89, 89, 89]
+    };
+
+    let mut push_item = |w_logical: f32, text: String, kind: BarItemKind| {
+        let w = scale_px(w_logical, s);
+        items.push(BarItem {
+            rect: [x, top, x + w, bottom],
+            text,
+            kind,
+        });
+        x += w + gap;
+    };
+
+    match &state.mode {
+        FloatingBarMode::Hidden => return (scale_px(320.0, s), height, items),
+        FloatingBarMode::Countdown { seconds_left } => {
+            push_item(
+                138.0,
+                format!("Quay sau {}s…", (*seconds_left).max(1)),
+                BarItemKind::Badge {
+                    dot: Some([250, 173, 20]),
+                    bg: warn_bg,
+                    fg: warn_fg,
+                    border: warn_bd,
+                },
+            );
+            push_item(
+                72.0,
+                "Hủy".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::CancelCountdown,
+                    enabled: true,
+                    style: BarButtonStyle::Danger,
+                },
+            );
+        }
+        FloatingBarMode::Starting => {
+            push_item(
+                182.0,
+                "Đang khởi động quay…".into(),
+                BarItemKind::Badge {
+                    dot: Some([250, 173, 20]),
+                    bg: warn_bg,
+                    fg: warn_fg,
+                    border: warn_bd,
+                },
+            );
+        }
+        FloatingBarMode::Recording {
+            elapsed_secs,
+            paused,
+            can_pause,
+            laser_on,
+            has_webcam,
+            webcam_float,
+        } => {
+            let mm = elapsed_secs / 60;
+            let ss = elapsed_secs % 60;
+            if *paused {
+                push_item(
+                    138.0,
+                    format!("TẠM DỪNG {mm:02}:{ss:02}"),
+                    BarItemKind::Badge {
+                        dot: Some([250, 173, 20]),
+                        bg: warn_bg,
+                        fg: warn_fg,
+                        border: warn_bd,
+                    },
+                );
+            } else {
+                push_item(
+                    104.0,
+                    format!("REC {mm:02}:{ss:02}"),
+                    BarItemKind::Badge {
+                        dot: Some([255, 77, 79]),
+                        bg: err_bg,
+                        fg: err_fg,
+                        border: err_bd,
+                    },
+                );
+            }
+            push_item(
+                84.0,
+                if *paused {
+                    "Tiếp tục".into()
+                } else {
+                    "Tạm dừng".into()
+                },
+                BarItemKind::Button {
+                    action: FloatingBarAction::TogglePause,
+                    enabled: *can_pause,
+                    style: BarButtonStyle::Neutral,
+                },
+            );
+            push_item(
+                60.0,
+                "Chụp".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::Snapshot,
+                    enabled: true,
+                    style: BarButtonStyle::Neutral,
+                },
+            );
+            push_item(
+                62.0,
+                "Laser".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::ToggleLaser,
+                    enabled: true,
+                    style: if *laser_on {
+                        BarButtonStyle::Active
+                    } else {
+                        BarButtonStyle::Neutral
+                    },
+                },
+            );
+            if *has_webcam {
+                push_item(
+                    54.0,
+                    "Cam".into(),
+                    BarItemKind::Button {
+                        action: FloatingBarAction::ToggleWebcam,
+                        enabled: true,
+                        style: if *webcam_float {
+                            BarButtonStyle::Active
+                        } else {
+                            BarButtonStyle::Neutral
+                        },
+                    },
+                );
+            }
+            push_item(
+                104.0,
+                "■ Dừng & Lưu".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::Stop,
+                    enabled: true,
+                    style: BarButtonStyle::Danger,
+                },
+            );
+            push_item(
+                76.0,
+                "Mở rộng".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::ExpandStudio,
+                    enabled: true,
+                    style: BarButtonStyle::Ghost,
+                },
+            );
+        }
+        FloatingBarMode::Stopping => {
+            push_item(
+                168.0,
+                "Đang lưu video…".into(),
+                BarItemKind::Badge {
+                    dot: Some([22, 119, 255]),
+                    bg: info_bg,
+                    fg: info_fg,
+                    border: info_bd,
+                },
+            );
+        }
+        FloatingBarMode::Saved { file_name } => {
+            push_item(
+                118.0,
+                "✓ Đã lưu video".into(),
+                BarItemKind::Badge {
+                    dot: None,
+                    bg: ok_bg,
+                    fg: ok_fg,
+                    border: ok_bd,
+                },
+            );
+            if !file_name.is_empty() {
+                push_item(
+                    148.0,
+                    truncate_filename(file_name, 22),
+                    BarItemKind::Label { fg: muted_fg },
+                );
+            }
+            push_item(
+                84.0,
+                "Mở video".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::OpenVideo,
+                    enabled: true,
+                    style: BarButtonStyle::Primary,
+                },
+            );
+            push_item(
+                94.0,
+                "Mở thư mục".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::OpenFolder,
+                    enabled: true,
+                    style: BarButtonStyle::Neutral,
+                },
+            );
+            push_item(
+                74.0,
+                "Mở rộng".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::ExpandStudio,
+                    enabled: true,
+                    style: BarButtonStyle::Ghost,
+                },
+            );
+            push_item(
+                30.0,
+                "×".into(),
+                BarItemKind::Button {
+                    action: FloatingBarAction::Dismiss,
+                    enabled: true,
+                    style: BarButtonStyle::Ghost,
+                },
+            );
+        }
+    }
+
+    let total_w = (x - gap + pad_x).max(scale_px(220.0, s));
+    (total_w, height, items)
+}
+
+fn hit_test_button(items: &[BarItem], x: i32, y: i32) -> Option<(usize, FloatingBarAction, bool)> {
+    for (idx, item) in items.iter().enumerate() {
+        if let BarItemKind::Button {
+            action, enabled, ..
+        } = item.kind
+        {
+            let [l, t, r, b] = item.rect;
+            if x >= l && x < r && y >= t && y < b {
+                return Some((idx, action, enabled));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+mod floating_bar_win {
+    use super::{
+        BarButtonStyle, BarItem, BarItemKind, FloatingBarAction, FloatingBarMode, FloatingBarState,
+        compute_floating_bar_layout, hit_test_button, scale_px,
+    };
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
+        HTCLIENT, HWND_TOPMOST, IDC_HAND, IDC_SIZEALL, LWA_ALPHA, LoadCursorW, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    use windows::core::w;
+
+    const WM_APP_SYNC: u32 = WM_APP + 17;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const SRCCOPY: u32 = 0x00CC0020;
+    const TRANSPARENT_BK: i32 = 1;
+    const PS_SOLID: i32 = 0;
+    const CLEARTYPE_QUALITY: u32 = 5;
+    const DT_CENTER: u32 = 0x00000001;
+    const DT_VCENTER: u32 = 0x00000004;
+    const DT_SINGLELINE: u32 = 0x00000020;
+    const DT_NOPREFIX: u32 = 0x00000800;
+
+    #[repr(C)]
+    struct OsVersionInfoExW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+        w_service_pack_major: u16,
+        w_service_pack_minor: u16,
+        w_suite_mask: u16,
+        w_product_type: u8,
+        w_reserved: u8,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: *mut c_void,
+        f_erase: i32,
+        rc_paint: RECT,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut OsVersionInfoExW) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> *mut c_void;
+        fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
+        fn FillRect(hdc: *mut c_void, lprc: *const RECT, hbr: *mut c_void) -> i32;
+        fn DrawTextW(
+            hdc: *mut c_void,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut RECT,
+            format: u32,
+        ) -> i32;
+        fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const RECT, b_erase: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+        fn CreatePen(i_style: i32, c_width: i32, color: u32) -> *mut c_void;
+        fn RoundRect(
+            hdc: *mut c_void,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
+        fn Ellipse(hdc: *mut c_void, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strike_out: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> *mut c_void;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    const fn colorref(c: [u8; 3]) -> u32 {
+        (c[0] as u32) | ((c[1] as u32) << 8) | ((c[2] as u32) << 16)
+    }
+
+    fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
+        [
+            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * t).round() as u8,
+            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * t).round() as u8,
+            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * t).round() as u8,
+        ]
+    }
+
+    pub fn windows_build_number() -> u32 {
+        static BUILD: OnceLock<u32> = OnceLock::new();
+        *BUILD.get_or_init(|| {
+            let mut info = OsVersionInfoExW {
+                dw_os_version_info_size: std::mem::size_of::<OsVersionInfoExW>() as u32,
+                dw_major_version: 0,
+                dw_minor_version: 0,
+                dw_build_number: 0,
+                dw_platform_id: 0,
+                sz_csd_version: [0; 128],
+                w_service_pack_major: 0,
+                w_service_pack_minor: 0,
+                w_suite_mask: 0,
+                w_product_type: 0,
+                w_reserved: 0,
+            };
+            let status = unsafe { RtlGetVersion(&mut info) };
+            if status == 0 { info.dw_build_number } else { 0 }
+        })
+    }
+
+    pub fn is_supported() -> bool {
+        // WDA_EXCLUDEFROMCAPTURE (0x11) requires Windows 10 version 2004 (build 19041) or newer.
+        windows_build_number() >= 19041
+    }
+
+    struct SharedState {
+        desired: FloatingBarState,
+    }
+
+    struct WndState {
+        shared: Arc<Mutex<SharedState>>,
+        action_tx: Sender<FloatingBarAction>,
+        on_action: Arc<dyn Fn() + Send + Sync>,
+        current: FloatingBarState,
+        items: Vec<BarItem>,
+        width: i32,
+        height: i32,
+        visible: bool,
+        user_pos: Option<(i32, i32)>,
+        hovered: Option<usize>,
+        pressed: Option<usize>,
+        tracking_mouse: bool,
+    }
+
+    impl WndState {
+        unsafe fn sync_from_shared(&mut self, hwnd: HWND) {
+            let next = match self.shared.lock() {
+                Ok(g) => g.desired.clone(),
+                Err(_) => return,
+            };
+            self.current = next;
+            if self.current.mode == FloatingBarMode::Hidden {
+                self.items.clear();
+                self.hovered = None;
+                self.pressed = None;
+                if self.visible {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    self.visible = false;
+                }
+                return;
+            }
+
+            let (w, h, items) = compute_floating_bar_layout(&self.current);
+            let size_changed = w != self.width || h != self.height;
+            self.width = w;
+            self.height = h;
+            self.items = items;
+
+            if !self.visible {
+                let (x, y) = if let Some((ux, uy)) = self.user_pos {
+                    (ux, uy)
+                } else {
+                    let (mx, my, mw, _mh) = self.current.monitor_rect;
+                    let cx = mx + ((mw - w) / 2).max(12);
+                    let cy = my + scale_px(12.0, self.current.scale);
+                    (cx, cy)
+                };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                };
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                // Apply WDA_EXCLUDEFROMCAPTURE after ShowWindow so DWM + WGC exclude this GDI
+                // window completely (100% invisible, never black). If unsupported/failed, hide.
+                if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+                    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    self.visible = false;
+                    return;
+                }
+                self.visible = true;
+            } else if size_changed {
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        w,
+                        h,
+                        SWP_NOMOVE | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            unsafe {
+                InvalidateRect(hwnd.0, std::ptr::null(), 0);
+            }
+        }
+
+        unsafe fn paint(&self, hwnd: HWND) {
+            let mut ps = PaintStruct {
+                hdc: std::ptr::null_mut(),
+                f_erase: 0,
+                rc_paint: RECT::default(),
+                f_restore: 0,
+                f_inc_update: 0,
+                rgb_reserved: [0; 32],
+            };
+            let hdc = unsafe { BeginPaint(hwnd.0, &mut ps) };
+            if hdc.is_null() {
+                return;
+            }
+            let mut rc = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &mut rc) };
+            let cw = (rc.right - rc.left).max(1);
+            let ch = (rc.bottom - rc.top).max(1);
+
+            let mem_dc = unsafe { CreateCompatibleDC(hdc) };
+            let mem_bmp = unsafe { CreateCompatibleBitmap(hdc, cw, ch) };
+            let old_bmp = unsafe { SelectObject(mem_dc, mem_bmp) };
+
+            let s = self.current.scale.clamp(0.75, 3.0);
+            let is_recording = matches!(
+                self.current.mode,
+                FloatingBarMode::Recording { paused: false, .. }
+            );
+            let bg_col = if self.current.dark_mode {
+                [24, 26, 32]
+            } else {
+                [252, 253, 255]
+            };
+            let border_col = if is_recording {
+                if self.current.dark_mode {
+                    [168, 52, 58]
+                } else {
+                    [235, 90, 95]
+                }
+            } else if self.current.dark_mode {
+                [60, 68, 82]
+            } else {
+                [210, 216, 226]
+            };
+
+            let bg_brush = unsafe { CreateSolidBrush(colorref(bg_col)) };
+            unsafe { FillRect(mem_dc, &rc, bg_brush) };
+
+            // Outer border frame
+            let border_pen = unsafe { CreatePen(PS_SOLID, 1, colorref(border_col)) };
+            let old_pen = unsafe { SelectObject(mem_dc, border_pen) };
+            let old_brush = unsafe { SelectObject(mem_dc, bg_brush) };
+            let outer_r = scale_px(12.0, s);
+            unsafe { RoundRect(mem_dc, 0, 0, cw, ch, outer_r, outer_r) };
+            unsafe {
+                SelectObject(mem_dc, old_pen);
+                SelectObject(mem_dc, old_brush);
+                DeleteObject(border_pen);
+                DeleteObject(bg_brush);
+            }
+
+            // Drag grip dots on the left (2 columns x 3 rows)
+            let grip_col = if self.current.dark_mode {
+                [120, 128, 142]
+            } else {
+                [160, 168, 180]
+            };
+            let grip_brush = unsafe { CreateSolidBrush(colorref(grip_col)) };
+            let grip_pen = unsafe { CreatePen(PS_SOLID, 1, colorref(grip_col)) };
+            let old_p = unsafe { SelectObject(mem_dc, grip_pen) };
+            let old_b = unsafe { SelectObject(mem_dc, grip_brush) };
+            let dot_d = scale_px(3.0, s).max(2);
+            let gx0 = scale_px(13.0, s);
+            let gy0 = (ch - scale_px(14.0, s)) / 2;
+            for col in 0..2 {
+                for row in 0..3 {
+                    let dx = gx0 + col * scale_px(6.0, s);
+                    let dy = gy0 + row * scale_px(5.5, s);
+                    unsafe { Ellipse(mem_dc, dx, dy, dx + dot_d, dy + dot_d) };
+                }
+            }
+            unsafe {
+                SelectObject(mem_dc, old_p);
+                SelectObject(mem_dc, old_b);
+                DeleteObject(grip_pen);
+                DeleteObject(grip_brush);
+            }
+
+            // Fonts (Segoe UI regular & semibold)
+            let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+            let font_h = -scale_px(13.0, s);
+            let font_reg = unsafe {
+                CreateFontW(
+                    font_h,
+                    0,
+                    0,
+                    0,
+                    500,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face.as_ptr(),
+                )
+            };
+            let font_bold = unsafe {
+                CreateFontW(
+                    font_h,
+                    0,
+                    0,
+                    0,
+                    700,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face.as_ptr(),
+                )
+            };
+            unsafe { SetBkMode(mem_dc, TRANSPARENT_BK) };
+            let old_font = unsafe { SelectObject(mem_dc, font_reg) };
+
+            let btn_r = scale_px(8.0, s);
+            for (idx, item) in self.items.iter().enumerate() {
+                let [l, t, r, b] = item.rect;
+                match item.kind {
+                    BarItemKind::Badge {
+                        dot,
+                        bg,
+                        fg,
+                        border,
+                    } => {
+                        let br = unsafe { CreateSolidBrush(colorref(bg)) };
+                        let pn = unsafe { CreatePen(PS_SOLID, 1, colorref(border)) };
+                        let op = unsafe { SelectObject(mem_dc, pn) };
+                        let ob = unsafe { SelectObject(mem_dc, br) };
+                        unsafe { RoundRect(mem_dc, l, t, r, b, btn_r, btn_r) };
+                        unsafe {
+                            SelectObject(mem_dc, op);
+                            SelectObject(mem_dc, ob);
+                            DeleteObject(pn);
+                            DeleteObject(br);
+                        }
+
+                        let mut text_rc = RECT {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        };
+                        if let Some(dot_rgb) = dot {
+                            let dd = scale_px(7.0, s).max(5);
+                            let dl = l + scale_px(8.0, s);
+                            let dt = t + ((b - t) - dd) / 2;
+                            let dbr = unsafe { CreateSolidBrush(colorref(dot_rgb)) };
+                            let dpn = unsafe { CreatePen(PS_SOLID, 1, colorref(dot_rgb)) };
+                            let op2 = unsafe { SelectObject(mem_dc, dpn) };
+                            let ob2 = unsafe { SelectObject(mem_dc, dbr) };
+                            unsafe { Ellipse(mem_dc, dl, dt, dl + dd, dt + dd) };
+                            unsafe {
+                                SelectObject(mem_dc, op2);
+                                SelectObject(mem_dc, ob2);
+                                DeleteObject(dpn);
+                                DeleteObject(dbr);
+                            }
+                            text_rc.left = dl + dd + scale_px(4.0, s);
+                        }
+                        unsafe {
+                            SelectObject(mem_dc, font_bold);
+                            SetTextColor(mem_dc, colorref(fg));
+                        }
+                        let wide: Vec<u16> = item.text.encode_utf16().collect();
+                        unsafe {
+                            DrawTextW(
+                                mem_dc,
+                                wide.as_ptr(),
+                                wide.len() as i32,
+                                &mut text_rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
+                    BarItemKind::Label { fg } => {
+                        let mut text_rc = RECT {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        };
+                        unsafe {
+                            SelectObject(mem_dc, font_reg);
+                            SetTextColor(mem_dc, colorref(fg));
+                        }
+                        let wide: Vec<u16> = item.text.encode_utf16().collect();
+                        unsafe {
+                            DrawTextW(
+                                mem_dc,
+                                wide.as_ptr(),
+                                wide.len() as i32,
+                                &mut text_rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
+                    BarItemKind::Button { enabled, style, .. } => {
+                        let hovered = enabled && self.hovered == Some(idx);
+                        let pressed = enabled && self.pressed == Some(idx);
+                        let (mut bg, mut fg, mut bd, bold) = match style {
+                            BarButtonStyle::Neutral => {
+                                if self.current.dark_mode {
+                                    ([38, 42, 52], [236, 240, 248], [64, 70, 84], false)
+                                } else {
+                                    ([245, 247, 250], [38, 38, 38], [217, 217, 217], false)
+                                }
+                            }
+                            BarButtonStyle::Active => {
+                                (self.current.accent, [255, 255, 255], self.current.accent, true)
+                            }
+                            BarButtonStyle::Primary => {
+                                (self.current.accent, [255, 255, 255], self.current.accent, true)
+                            }
+                            BarButtonStyle::Danger => {
+                                ([220, 44, 52], [255, 255, 255], [220, 44, 52], true)
+                            }
+                            BarButtonStyle::Ghost => {
+                                if self.current.dark_mode {
+                                    (bg_col, [186, 194, 208], [52, 58, 70], false)
+                                } else {
+                                    (bg_col, [89, 89, 89], [220, 224, 232], false)
+                                }
+                            }
+                        };
+                        if !enabled {
+                            bg = if self.current.dark_mode {
+                                [32, 35, 42]
+                            } else {
+                                [242, 242, 242]
+                            };
+                            fg = if self.current.dark_mode {
+                                [102, 108, 120]
+                            } else {
+                                [170, 170, 170]
+                            };
+                            bd = if self.current.dark_mode {
+                                [48, 52, 62]
+                            } else {
+                                [224, 224, 224]
+                            };
+                        } else if pressed {
+                            bg = mix(bg, [0, 0, 0], 0.18);
+                        } else if hovered {
+                            bg = if self.current.dark_mode {
+                                mix(bg, [255, 255, 255], 0.14)
+                            } else {
+                                mix(bg, [0, 0, 0], 0.08)
+                            };
+                        }
+
+                        let br = unsafe { CreateSolidBrush(colorref(bg)) };
+                        let pn = unsafe { CreatePen(PS_SOLID, 1, colorref(bd)) };
+                        let op = unsafe { SelectObject(mem_dc, pn) };
+                        let ob = unsafe { SelectObject(mem_dc, br) };
+                        unsafe { RoundRect(mem_dc, l, t, r, b, btn_r, btn_r) };
+                        unsafe {
+                            SelectObject(mem_dc, op);
+                            SelectObject(mem_dc, ob);
+                            DeleteObject(pn);
+                            DeleteObject(br);
+                        }
+
+                        let mut text_rc = RECT {
+                            left: l,
+                            top: t,
+                            right: r,
+                            bottom: b,
+                        };
+                        unsafe {
+                            SelectObject(mem_dc, if bold { font_bold } else { font_reg });
+                            SetTextColor(mem_dc, colorref(fg));
+                        }
+                        let wide: Vec<u16> = item.text.encode_utf16().collect();
+                        unsafe {
+                            DrawTextW(
+                                mem_dc,
+                                wide.as_ptr(),
+                                wide.len() as i32,
+                                &mut text_rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
+                }
+            }
+
+            unsafe {
+                SelectObject(mem_dc, old_font);
+                DeleteObject(font_reg);
+                DeleteObject(font_bold);
+                BitBlt(hdc, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(mem_bmp);
+                DeleteDC(mem_dc);
+                EndPaint(hwnd.0, &ps);
+            }
+        }
+    }
+
+    unsafe fn state_ptr(hwnd: HWND) -> *mut WndState {
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WndState }
+    }
+
+    unsafe extern "system" fn floating_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { state_ptr(hwnd) };
+        if ptr.is_null() {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        let state = unsafe { &mut *ptr };
+
+        match msg {
+            WM_APP_SYNC => {
+                unsafe { state.sync_from_shared(hwnd) };
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                unsafe { state.paint(hwnd) };
+                return LRESULT(0);
+            }
+            WM_NCHITTEST => {
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                    let cx = sx - wr.left;
+                    let cy = sy - wr.top;
+                    if hit_test_button(&state.items, cx, cy).is_some() {
+                        return LRESULT(HTCLIENT as isize);
+                    }
+                }
+                return LRESULT(HTCAPTION as isize);
+            }
+            WM_SETCURSOR => {
+                let hit = (lparam.0 & 0xFFFF) as u32;
+                let cursor_id = if hit == HTCLIENT {
+                    IDC_HAND
+                } else {
+                    IDC_SIZEALL
+                };
+                if let Ok(cur) = unsafe { LoadCursorW(None, cursor_id) } {
+                    unsafe { SetCursor(Some(cur)) };
+                    return LRESULT(1);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let next_hover = hit_test_button(&state.items, cx, cy)
+                    .and_then(|(idx, _, en)| en.then_some(idx));
+                if next_hover != state.hovered {
+                    state.hovered = next_hover;
+                    unsafe { InvalidateRect(hwnd.0, std::ptr::null(), 0) };
+                }
+                if !state.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                        state.tracking_mouse = true;
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE => {
+                state.tracking_mouse = false;
+                if state.hovered.is_some() || state.pressed.is_some() {
+                    state.hovered = None;
+                    state.pressed = None;
+                    unsafe { InvalidateRect(hwnd.0, std::ptr::null(), 0) };
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                state.pressed = hit_test_button(&state.items, cx, cy)
+                    .and_then(|(idx, _, en)| en.then_some(idx));
+                unsafe { InvalidateRect(hwnd.0, std::ptr::null(), 0) };
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let was_pressed = state.pressed.take();
+                unsafe { InvalidateRect(hwnd.0, std::ptr::null(), 0) };
+                if let Some((idx, action, true)) = hit_test_button(&state.items, cx, cy)
+                    && was_pressed == Some(idx)
+                {
+                    let _ = state.action_tx.send(action);
+                    (state.on_action)();
+                }
+                return LRESULT(0);
+            }
+            WM_EXITSIZEMOVE => {
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                    state.user_pos = Some((wr.left, wr.top));
+                }
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(ptr));
+                    PostQuitMessage(0);
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub struct FloatingRecordBar {
+        shared: Arc<Mutex<SharedState>>,
+        hwnd_raw: Arc<AtomicIsize>,
+        action_rx: Receiver<FloatingBarAction>,
+        last_sent: Option<FloatingBarState>,
+    }
+
+    impl FloatingRecordBar {
+        pub fn is_supported() -> bool {
+            is_supported()
+        }
+
+        pub fn new(on_action: impl Fn() + Send + Sync + 'static) -> Self {
+            let shared = Arc::new(Mutex::new(SharedState {
+                desired: FloatingBarState::default(),
+            }));
+            let hwnd_raw = Arc::new(AtomicIsize::new(0));
+            let (action_tx, action_rx) = channel();
+
+            if is_supported() {
+                let shared2 = shared.clone();
+                let hwnd_raw2 = hwnd_raw.clone();
+                let on_action: Arc<dyn Fn() + Send + Sync> = Arc::new(on_action);
+                std::thread::Builder::new()
+                    .name("phudong-floating-bar".into())
+                    .spawn(move || unsafe {
+                        let class_name = w!("PhuDongFloatingRecordBar");
+                        let wc = WNDCLASSEXW {
+                            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                            style: CS_HREDRAW | CS_VREDRAW,
+                            lpfnWndProc: Some(floating_wndproc),
+                            hInstance: HINSTANCE::default(),
+                            lpszClassName: class_name,
+                            ..Default::default()
+                        };
+                        let _ = RegisterClassExW(&wc);
+
+                        let Ok(hwnd) = CreateWindowExW(
+                            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                            class_name,
+                            w!("PhuDong Recording Bar"),
+                            WS_POPUP,
+                            0,
+                            0,
+                            360,
+                            48,
+                            None,
+                            None,
+                            Some(HINSTANCE::default()),
+                            None,
+                        ) else {
+                            return;
+                        };
+
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 248, LWA_ALPHA);
+                        let corner = DWMWCP_ROUND;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_WINDOW_CORNER_PREFERENCE,
+                            &corner as *const _ as *const _,
+                            std::mem::size_of_val(&corner) as u32,
+                        );
+
+                        let boxed = Box::new(WndState {
+                            shared: shared2,
+                            action_tx,
+                            on_action,
+                            current: FloatingBarState::default(),
+                            items: Vec::new(),
+                            width: 360,
+                            height: 48,
+                            visible: false,
+                            user_pos: None,
+                            hovered: None,
+                            pressed: None,
+                            tracking_mouse: false,
+                        });
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(boxed) as isize);
+                        hwnd_raw2.store(hwnd.0 as isize, Ordering::Release);
+
+                        // Sync immediately in case an update arrived before window creation finished.
+                        let _ = PostMessageW(Some(hwnd), WM_APP_SYNC, WPARAM(0), LPARAM(0));
+
+                        let mut msg = MSG::default();
+                        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        hwnd_raw2.store(0, Ordering::Release);
+                    })
+                    .ok();
+            }
+
+            Self {
+                shared,
+                hwnd_raw,
+                action_rx,
+                last_sent: None,
+            }
+        }
+
+        pub fn update(&mut self, state: FloatingBarState) {
+            if self.last_sent.as_ref() == Some(&state) {
+                return;
+            }
+            self.last_sent = Some(state.clone());
+            if let Ok(mut guard) = self.shared.lock() {
+                guard.desired = state;
+            }
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut c_void);
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_SYNC, WPARAM(0), LPARAM(0)) };
+            }
+        }
+
+        pub fn hide(&mut self) {
+            let mut next = self.last_sent.clone().unwrap_or_default();
+            next.mode = FloatingBarMode::Hidden;
+            self.update(next);
+        }
+
+        pub fn poll_actions(&self) -> Vec<FloatingBarAction> {
+            let mut out = Vec::new();
+            while let Ok(act) = self.action_rx.try_recv() {
+                out.push(act);
+            }
+            out
+        }
+    }
+
+    impl Drop for FloatingRecordBar {
+        fn drop(&mut self) {
+            let raw = self.hwnd_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut c_void);
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod floating_bar_win {
+    use super::{FloatingBarAction, FloatingBarState};
+
+    pub struct FloatingRecordBar;
+
+    impl FloatingRecordBar {
+        pub fn is_supported() -> bool {
+            false
+        }
+        pub fn new(_on_action: impl Fn() + Send + Sync + 'static) -> Self {
+            Self
+        }
+        pub fn update(&mut self, _state: FloatingBarState) {}
+        pub fn hide(&mut self) {}
+        pub fn poll_actions(&self) -> Vec<FloatingBarAction> {
+            Vec::new()
+        }
+    }
+}
+
+pub use floating_bar_win::FloatingRecordBar;
+
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::parse_hotkey;
@@ -983,5 +2234,72 @@ mod tests {
         assert_eq!(pairing.on_char('x' as u16, false), (false, true));
 
         assert_eq!(buf.take().as_deref(), Some("áếng"));
+    }
+
+    #[test]
+    fn floating_bar_layout_and_hit_testing() {
+        let state = super::FloatingBarState {
+            mode: super::FloatingBarMode::Recording {
+                elapsed_secs: 65,
+                paused: false,
+                can_pause: true,
+                laser_on: true,
+                has_webcam: true,
+                webcam_float: false,
+            },
+            dark_mode: true,
+            accent: [22, 119, 255],
+            scale: 1.0,
+            monitor_rect: (0, 0, 1920, 1080),
+        };
+        let (w, h, items) = super::compute_floating_bar_layout(&state);
+        assert!(w > 400 && h == 48);
+        // Drag grip area on the far left must NOT hit a button (so WM_NCHITTEST returns HTCAPTION)
+        assert_eq!(super::hit_test_button(&items, 12, 24), None);
+
+        // Stop button must exist and be hit-testable at its center
+        let stop_item = items
+            .iter()
+            .find(|it| {
+                matches!(
+                    it.kind,
+                    super::BarItemKind::Button {
+                        action: super::FloatingBarAction::Stop,
+                        ..
+                    }
+                )
+            })
+            .expect("Stop button present");
+        let [l, t, r, b] = stop_item.rect;
+        let hit = super::hit_test_button(&items, (l + r) / 2, (t + b) / 2);
+        assert_eq!(
+            hit.map(|(_, a, en)| (a, en)),
+            Some((super::FloatingBarAction::Stop, true))
+        );
+
+        // Saved mode must expose OpenVideo, OpenFolder, ExpandStudio, Dismiss
+        let saved_state = super::FloatingBarState {
+            mode: super::FloatingBarMode::Saved {
+                file_name: "recording_2026_12_15_very_long_name.mp4".into(),
+            },
+            ..state
+        };
+        let (_, _, saved_items) = super::compute_floating_bar_layout(&saved_state);
+        let actions: Vec<_> = saved_items
+            .iter()
+            .filter_map(|it| match it.kind {
+                super::BarItemKind::Button { action, .. } => Some(action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                super::FloatingBarAction::OpenVideo,
+                super::FloatingBarAction::OpenFolder,
+                super::FloatingBarAction::ExpandStudio,
+                super::FloatingBarAction::Dismiss,
+            ]
+        );
     }
 }
