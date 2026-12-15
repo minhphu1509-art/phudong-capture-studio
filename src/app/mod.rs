@@ -177,6 +177,7 @@ pub struct CaptureApp {
     trim_gif_fps: u32,
     video_tool_busy: bool,
     compact_bar: bool,
+    compact_bar_settle: u8,
     auto_collapse_on_record: bool,
     last_recorded_video: Option<PathBuf>,
     app_icon: Option<TextureHandle>,
@@ -272,6 +273,7 @@ impl CaptureApp {
             trim_gif_fps: 12,
             video_tool_busy: false,
             compact_bar: false,
+            compact_bar_settle: 0,
             auto_collapse_on_record: true,
             last_recorded_video: None,
             app_icon,
@@ -552,26 +554,67 @@ impl CaptureApp {
         resp
     }
 
-    fn enter_compact_bar(&mut self, ctx: &egui::Context) {
-        self.compact_bar = true;
-        let bar_w = 780.0f32;
-        let bar_h = 52.0f32;
-        let (x, y) = self
-            .monitors
-            .get(self.selected_monitor)
-            .map(|m| {
-                let cx = m.x as f32 + (m.width as f32 / m.scale.max(1.0) - bar_w) * 0.5;
-                (cx.max(m.x as f32 + 12.0), m.y as f32 + 8.0)
-            })
-            .unwrap_or((240.0, 8.0));
+    fn compact_bar_geometry(&self, ctx: &egui::Context) -> (Vec2, Pos2) {
+        let ctx_scale = ctx.pixels_per_point().max(1.0);
+        let bar_h = 54.0f32;
+        if let Some(m) = self.monitors.get(self.selected_monitor) {
+            let mon_scale = if m.scale.is_finite() && m.scale > 0.5 {
+                m.scale
+            } else {
+                ctx_scale
+            };
+            let mon_logical_w = if m.width > 0 {
+                (m.width as f32 / mon_scale).max(624.0)
+            } else {
+                960.0
+            };
+            let bar_w = 920.0f32.min((mon_logical_w - 24.0).max(600.0));
+            let mon_x = m.x as f32 / ctx_scale;
+            let mon_y = m.y as f32 / ctx_scale;
+            let cx = mon_x + (mon_logical_w - bar_w) * 0.5;
+            (
+                Vec2::new(bar_w, bar_h),
+                Pos2::new(cx.max(mon_x + 12.0), mon_y + 8.0),
+            )
+        } else {
+            (Vec2::new(920.0, bar_h), Pos2::new(240.0, 8.0))
+        }
+    }
+
+    fn apply_compact_bar_viewport(&self, ctx: &egui::Context, size: Vec2, pos: Pos2) {
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 44.0)));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 44.0)));
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(bar_w, bar_h)));
-        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(Pos2::new(x, y)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+    }
+
+    fn enter_compact_bar(&mut self, ctx: &egui::Context) {
+        self.compact_bar = true;
+        let is_max_or_fs = ctx.input(|i| {
+            let vp = i.viewport();
+            vp.maximized.unwrap_or(false) || vp.fullscreen.unwrap_or(false)
+        });
+        if is_max_or_fs {
+            // Un-fullscreen & unmaximize FIRST so Win32 SW_RESTORE completes cleanly
+            // before stripping decorations and resizing; App::ui finishes settling
+            // over the next few frames.
+            self.compact_bar_settle = 8;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(560.0, 44.0)));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        } else {
+            self.compact_bar_settle = 6;
+            let (size, pos) = self.compact_bar_geometry(ctx);
+            self.apply_compact_bar_viewport(ctx, size, pos);
+        }
+        ctx.request_repaint();
         self.set_status("Đã thu gọn thành thanh công cụ nổi phía trên");
     }
 
@@ -580,6 +623,9 @@ impl CaptureApp {
             return;
         }
         self.compact_bar = false;
+        self.compact_bar_settle = 0;
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
         ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(980.0, 640.0)));
@@ -604,12 +650,15 @@ impl CaptureApp {
             .fill(tokens.bg_container)
             .stroke(Stroke::new(1.5, tokens.primary_border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 8))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding = Vec2::new(9.0, 5.0);
                 ui.horizontal_centered(|ui| {
                     // Thumbnail with right-click quick popup + drag handle
                     let thumb_resp = self.render_thumbnail_popup(ui, 28.0);
                     if thumb_resp.drag_started() {
+                        self.compact_bar_settle = 0;
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                     let drag_resp = ui.add(
@@ -622,6 +671,7 @@ impl CaptureApp {
                         .sense(Sense::drag()),
                     );
                     if drag_resp.drag_started() {
+                        self.compact_bar_settle = 0;
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
                     ui.separator();
@@ -715,8 +765,16 @@ impl CaptureApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| saved_path.display().to_string());
-                        ui.label(RichText::new(fname).small().color(tokens.text_secondary))
+                        ui.scope(|ui| {
+                            ui.set_max_width(180.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(fname).small().color(tokens.text_secondary),
+                                )
+                                .truncate(),
+                            )
                             .on_hover_text(saved_path.display().to_string());
+                        });
                         if ui.button("Mở video").clicked() {
                             let _ = open::that(&saved_path);
                         }
@@ -4614,6 +4672,44 @@ impl eframe::App for CaptureApp {
             }
         }
         if self.compact_bar {
+            if self.compact_bar_settle > 0 {
+                let (is_maximized, is_fullscreen, current_size, current_pos) = ui.input(|i| {
+                    let vp = i.viewport();
+                    (
+                        vp.maximized.unwrap_or(false),
+                        vp.fullscreen.unwrap_or(false),
+                        vp.inner_rect.map(|r| r.size()),
+                        vp.outer_rect.map(|r| r.min),
+                    )
+                });
+                let (target_size, target_pos) = self.compact_bar_geometry(&ctx);
+                let size_mismatch = current_size.is_none_or(|s| {
+                    (s.x - target_size.x).abs() > 4.0 || (s.y - target_size.y).abs() > 4.0
+                });
+                let pos_mismatch = current_pos.is_none_or(|p| {
+                    (p.x - target_pos.x).abs() > 8.0 || (p.y - target_pos.y).abs() > 8.0
+                });
+
+                if is_maximized || is_fullscreen {
+                    if self.compact_bar_settle > 4 {
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(
+                            560.0, 44.0,
+                        )));
+                    } else {
+                        self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
+                    }
+                    self.compact_bar_settle -= 1;
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                } else if size_mismatch || pos_mismatch {
+                    self.apply_compact_bar_viewport(&ctx, target_size, target_pos);
+                    self.compact_bar_settle -= 1;
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                } else {
+                    self.compact_bar_settle = 0;
+                }
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.compact_bar_ui(ui));
