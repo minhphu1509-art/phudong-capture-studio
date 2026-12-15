@@ -197,6 +197,11 @@ pub struct CaptureApp {
     scroll_cancel: Option<Arc<AtomicBool>>,
     quitting: bool,
     unicode_hook_installed: bool,
+    main_hwnd: isize,
+    capturing_screen: bool,
+    overlay_pending_restore_normal: bool,
+    snapshot_was_visible: bool,
+    pending_webcam_stop: Option<WebcamPreviewHandle>,
 }
 
 impl CaptureApp {
@@ -302,6 +307,11 @@ impl CaptureApp {
             scroll_cancel: None,
             quitting: false,
             unicode_hook_installed: false,
+            main_hwnd: 0,
+            capturing_screen: false,
+            overlay_pending_restore_normal: false,
+            snapshot_was_visible: false,
+            pending_webcam_stop: None,
             settings,
         };
         if !app.platform.status.is_empty() {
@@ -375,18 +385,85 @@ impl CaptureApp {
     }
 
     // ---------- capture actions ----------
-    fn spawn_capture<F>(&self, ctx: &egui::Context, delay: u32, label: &str, f: F)
+    fn hide_for_capture(&mut self, ctx: &egui::Context) {
+        self.capturing_screen = true;
+        self.compact_bar_settle = 0;
+        for pin in &self.pins {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of(("phudong-pin", pin.id)),
+                ViewportCommand::Visible(false),
+            );
+        }
+        if self.webcam_bubble_float {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("phudong-webcam-bubble"),
+                ViewportCommand::Visible(false),
+            );
+        }
+        crate::platform::hide_window_for_capture(self.main_hwnd);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn restore_after_capture(&mut self, ctx: &egui::Context, focus: bool) {
+        self.capturing_screen = false;
+        let restore_overlay_chrome = std::mem::take(&mut self.overlay_pending_restore_normal);
+        for pin in &self.pins {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of(("phudong-pin", pin.id)),
+                ViewportCommand::Visible(true),
+            );
+        }
+        if self.webcam_bubble_float {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::from_hash_of("phudong-webcam-bubble"),
+                ViewportCommand::Visible(true),
+            );
+        }
+        if self.compact_bar {
+            crate::platform::show_window_after_capture(self.main_hwnd, focus);
+            self.enter_compact_bar(ctx);
+        } else {
+            if restore_overlay_chrome {
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(980.0, 640.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1320.0, 860.0)));
+            }
+            crate::platform::show_window_after_capture(self.main_hwnd, focus);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            if focus {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+        }
+    }
+
+    fn restore_from_hidden_for_record(&mut self, ctx: &egui::Context) {
+        self.hidden_for_record = false;
+        if self.compact_bar {
+            crate::platform::show_window_after_capture(self.main_hwnd, true);
+            self.enter_compact_bar(ctx);
+        } else {
+            crate::platform::show_window_after_capture(self.main_hwnd, true);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    fn spawn_capture<F>(&mut self, ctx: &egui::Context, delay: u32, label: &str, f: F)
     where
         F: FnOnce() -> anyhow::Result<RgbaImage> + Send + 'static,
     {
         if self.settings.hide_app_before_capture {
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hide_for_capture(ctx);
         }
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         let label = label.to_string();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350 + delay as u64 * 1000));
+            std::thread::sleep(Duration::from_millis(150 + delay as u64 * 1000));
+            crate::platform::dwm_flush();
             match f() {
                 Ok(img) => {
                     let _ = tx.send(AppEvent::Captured(img, label));
@@ -405,14 +482,15 @@ impl CaptureApp {
             self.selected_monitor = capture::primary_monitor_index();
         }
         let monitor_index = self.selected_monitor;
-        // Always hide the app window before freezing the monitor so DWM
-        // finishes fading it out and it never blocks or ghosts into the frame.
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        // Always hide the app window synchronously before freezing the monitor so DWM
+        // finishes composing a clean frame without the app UI.
+        self.hide_for_capture(ctx);
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         let delay = self.settings.delay_seconds;
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(350 + delay as u64 * 1000));
+            std::thread::sleep(Duration::from_millis(150 + delay as u64 * 1000));
+            crate::platform::dwm_flush();
             match capture::capture_monitor(monitor_index) {
                 Ok(image) => {
                     let _ = tx.send(AppEvent::OverlayReady {
@@ -881,9 +959,18 @@ impl CaptureApp {
 
     fn capture_snapshot_while_recording(&mut self, ctx: &egui::Context) {
         let idx = self.selected_monitor;
+        let should_hide = !self.hidden_for_record && self.settings.hide_app_before_capture;
+        if should_hide {
+            self.snapshot_was_visible = true;
+            self.hide_for_capture(ctx);
+        }
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            if should_hide {
+                std::thread::sleep(Duration::from_millis(150));
+                crate::platform::dwm_flush();
+            }
             match capture::capture_monitor(idx) {
                 Ok(img) => {
                     let _ = tx.send(AppEvent::Captured(img, "Ảnh khi đang quay".into()));
@@ -898,13 +985,58 @@ impl CaptureApp {
 
     fn on_captured(&mut self, ctx: &egui::Context, image: RgbaImage, source: String) {
         let is_recording = self.recorder.is_some();
-        if !is_recording {
-            if self.compact_bar && self.settings.open_editor_after_capture {
-                self.exit_compact_bar(ctx);
+        if image.width() == 0 || image.height() == 0 {
+            if is_recording {
+                if std::mem::take(&mut self.snapshot_was_visible) {
+                    self.restore_after_capture(ctx, false);
+                } else {
+                    self.capturing_screen = false;
+                }
+            } else {
+                self.restore_after_capture(ctx, true);
             }
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.set_error("Ảnh chụp rỗng (0×0 px), không thể lưu hoặc mở trình sửa");
+            return;
         }
+        if is_recording {
+            if std::mem::take(&mut self.snapshot_was_visible) {
+                self.restore_after_capture(ctx, false);
+            } else {
+                self.capturing_screen = false;
+            }
+            let mut notes = Vec::new();
+            if self.settings.copy_after_capture {
+                match tools::copy_image_to_clipboard(&image) {
+                    Ok(()) => notes.push("đã sao chép clipboard".to_string()),
+                    Err(e) => notes.push(format!("clipboard lỗi: {e}")),
+                }
+            }
+            let path = self
+                .settings
+                .output_path("capture", self.settings.image_format.extension());
+            match tools::save_image(
+                &image,
+                &path,
+                self.settings.image_format,
+                self.settings.jpeg_quality,
+            ) {
+                Ok(()) => {
+                    self.history_loaded = false;
+                    notes.push(format!("đã lưu {}", path.display()));
+                }
+                Err(e) => notes.push(format!("lưu lỗi: {e:#}")),
+            }
+            self.set_status(if notes.is_empty() {
+                format!("Đã chụp: {source}")
+            } else {
+                format!("Đã chụp {source} — {}", notes.join(", "))
+            });
+            return;
+        }
+        if self.compact_bar && self.settings.open_editor_after_capture {
+            self.exit_compact_bar(ctx);
+        }
+        self.restore_after_capture(ctx, true);
         self.current_image = Some(image);
         self.current_source = source.clone();
         self.annotations.clear();
@@ -921,17 +1053,21 @@ impl CaptureApp {
         self.cached_adjusted = None;
         self.preview_dirty = true;
         self.history_loaded = false;
-        if !is_recording && self.settings.open_editor_after_capture {
+        if self.settings.open_editor_after_capture {
             self.page = Page::Editor;
         }
         let mut notes = Vec::new();
         if self.settings.copy_after_capture {
-            match tools::copy_image_to_clipboard(self.current_image.as_ref().unwrap()) {
+            let exported = self.export_image();
+            let to_copy = exported
+                .as_ref()
+                .unwrap_or_else(|| self.current_image.as_ref().unwrap());
+            match tools::copy_image_to_clipboard(to_copy) {
                 Ok(()) => notes.push("đã sao chép clipboard".to_string()),
                 Err(e) => notes.push(format!("clipboard lỗi: {e}")),
             }
         }
-        if self.settings.save_after_capture || is_recording {
+        if self.settings.save_after_capture {
             match self.export_to_file() {
                 Ok(path) => notes.push(format!("đã lưu {}", path.display())),
                 Err(e) => notes.push(format!("lưu lỗi: {e:#}")),
@@ -1090,6 +1226,9 @@ impl CaptureApp {
         let img = self
             .export_image()
             .ok_or_else(|| anyhow::anyhow!("Chưa có ảnh để lưu"))?;
+        if img.width() == 0 || img.height() == 0 {
+            anyhow::bail!("Ảnh chụp rỗng (0×0 px), không thể lưu");
+        }
         let path = self
             .settings
             .output_path("capture", self.settings.image_format.extension());
@@ -1105,7 +1244,7 @@ impl CaptureApp {
 
     fn stop_webcam_preview(&mut self) {
         if let Some(h) = self.webcam_preview.take() {
-            h.stop();
+            std::thread::spawn(move || h.stop());
         }
         self.webcam_preview_tex = None;
         self.webcam_bubble_float = false;
@@ -1238,16 +1377,24 @@ impl CaptureApp {
         let hide_for_record = self.auto_collapse_on_record;
         if hide_for_record {
             self.hidden_for_record = true;
-            if FloatingRecordBar::is_supported() {
+            if self.floating_bar.is_available() {
                 self.floating_bar_active = true;
             }
+            self.compact_bar_settle = 0;
+            crate::platform::hide_window_for_capture(self.main_hwnd);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.sync_floating_bar(ctx);
         }
+        let pending_preview = self.pending_webcam_stop.take();
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
+            if let Some(preview) = pending_preview {
+                preview.stop();
+            }
             if hide_for_record {
-                std::thread::sleep(Duration::from_millis(350));
+                std::thread::sleep(Duration::from_millis(180));
+                crate::platform::dwm_flush();
             }
             let res = recorder::start_recording(cfg).map_err(|e| format!("{e:#}"));
             let _ = tx.send(AppEvent::RecordStarted(res));
@@ -1294,11 +1441,17 @@ impl CaptureApp {
             let _ = self.settings.save();
         }
 
-        // Release DirectShow webcam (or idle preview) before FFmpeg recording opens it.
+        // Release DirectShow webcam (or idle preview) before FFmpeg recording opens it,
+        // without blocking the UI thread.
         if self.webcam_preview.is_some()
             && (need_webcam || !self.webcam_bubble_float)
         {
-            self.stop_webcam_preview();
+            if let Some(old) = self.pending_webcam_stop.take() {
+                std::thread::spawn(move || old.stop());
+            }
+            self.pending_webcam_stop = self.webcam_preview.take();
+            self.webcam_preview_tex = None;
+            self.webcam_bubble_float = false;
         }
         let cfg = self.record_config(region);
         self.page = Page::Record;
@@ -1307,10 +1460,13 @@ impl CaptureApp {
         } else {
             let wait = Duration::from_secs(self.settings.countdown_seconds as u64);
             self.pending_record = Some((Instant::now() + wait, cfg));
-            if self.auto_collapse_on_record && FloatingRecordBar::is_supported() {
+            if self.auto_collapse_on_record && self.floating_bar.is_available() {
                 self.hidden_for_record = true;
                 self.floating_bar_active = true;
+                self.compact_bar_settle = 0;
+                crate::platform::hide_window_for_capture(self.main_hwnd);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.sync_floating_bar(ctx);
             }
             self.set_status(format!(
                 "Bắt đầu quay sau {} giây…",
@@ -1401,7 +1557,18 @@ impl CaptureApp {
                 self.start_record_source(ctx);
             }
             AppCommand::RecordToggle => {
-                if self.recorder.is_some() {
+                if self.pending_record.is_some() {
+                    self.pending_record = None;
+                    if let Some(h) = self.pending_webcam_stop.take() {
+                        std::thread::spawn(move || h.stop());
+                    }
+                    self.floating_bar_active = false;
+                    self.floating_bar.hide();
+                    if self.hidden_for_record {
+                        self.restore_from_hidden_for_record(ctx);
+                    }
+                    self.set_status("Đã hủy đếm ngược quay video");
+                } else if self.recorder.is_some() {
                     self.stop_recording(ctx);
                 } else {
                     self.start_record_source(ctx);
@@ -1438,8 +1605,7 @@ impl CaptureApp {
                 if self.compact_bar {
                     self.exit_compact_bar(ctx);
                 }
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                self.restore_after_capture(ctx, true);
             }
             AppCommand::Quit => {
                 self.floating_bar_active = false;
@@ -1496,37 +1662,47 @@ impl CaptureApp {
                 if self.compact_bar {
                     self.exit_compact_bar(ctx);
                 }
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                self.restore_after_capture(ctx, true);
             }
             FloatingBarAction::Dismiss => {
                 self.floating_bar_active = false;
                 self.floating_bar.hide();
                 self.last_recorded_video = None;
                 if self.hidden_for_record {
-                    self.hidden_for_record = false;
                     if !self.settings.minimize_to_tray {
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                        self.restore_from_hidden_for_record(ctx);
+                    } else {
+                        self.hidden_for_record = false;
                     }
                 }
             }
             FloatingBarAction::CancelCountdown => {
                 self.pending_record = None;
+                if let Some(h) = self.pending_webcam_stop.take() {
+                    std::thread::spawn(move || h.stop());
+                }
                 self.floating_bar_active = false;
                 self.floating_bar.hide();
                 if self.hidden_for_record {
-                    self.hidden_for_record = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.restore_from_hidden_for_record(ctx);
                 }
                 self.set_status("Đã hủy đếm ngược quay video");
+            }
+            FloatingBarAction::Unavailable => {
+                self.floating_bar_active = false;
+                self.floating_bar.hide();
+                if self.hidden_for_record {
+                    self.restore_from_hidden_for_record(ctx);
+                }
+                self.set_status(
+                    "Không thể bật thanh điều khiển nổi trên máy này — đang hiển thị cửa sổ chính.",
+                );
             }
         }
     }
 
     fn sync_floating_bar(&mut self, ctx: &egui::Context) {
-        if !self.floating_bar_active || !FloatingRecordBar::is_supported() {
+        if !self.floating_bar_active || !self.floating_bar.is_available() {
             self.floating_bar.hide();
             return;
         }
@@ -1636,6 +1812,7 @@ impl CaptureApp {
                         Vec::new()
                     };
                     let (target_size, target_pos) = self.overlay_geometry(ctx, monitor_index, &image);
+                    self.capturing_screen = false;
                     self.overlay = Some(OverlayState {
                         image,
                         texture,
@@ -1647,12 +1824,23 @@ impl CaptureApp {
                         settle_frames: 6,
                         selected_window_label: None,
                     });
+                    crate::platform::show_window_after_capture(self.main_hwnd, true);
                     apply_overlay_viewport(ctx, target_size, target_pos);
                     ctx.request_repaint();
                 }
                 AppEvent::Error(msg) => {
                     self.scroll_cancel = None;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    let snap_was_vis = std::mem::take(&mut self.snapshot_was_visible);
+                    if self.recorder.is_none() && !self.starting_record && !self.stopping_record {
+                        self.floating_bar_active = false;
+                        self.floating_bar.hide();
+                        self.hidden_for_record = false;
+                        self.restore_after_capture(ctx, true);
+                    } else if snap_was_vis {
+                        self.restore_after_capture(ctx, false);
+                    } else {
+                        self.capturing_screen = false;
+                    }
                     self.set_error(format!("Lỗi: {msg}"));
                 }
                 AppEvent::Status(msg) => self.set_status(msg),
@@ -1706,9 +1894,10 @@ impl CaptureApp {
                             self.platform.set_recording_state(true, false);
                             if self.auto_collapse_on_record {
                                 self.hidden_for_record = true;
-                                if FloatingRecordBar::is_supported() {
+                                if self.floating_bar.is_available() {
                                     self.floating_bar_active = true;
                                 }
+                                crate::platform::hide_window_for_capture(self.main_hwnd);
                                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                             }
                             self.set_status(format!("Đang quay: {out_display}"));
@@ -1717,9 +1906,7 @@ impl CaptureApp {
                             self.floating_bar_active = false;
                             self.floating_bar.hide();
                             if self.hidden_for_record {
-                                self.hidden_for_record = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                                self.restore_from_hidden_for_record(ctx);
                             }
                             if self.compact_bar {
                                 self.exit_compact_bar(ctx);
@@ -1742,21 +1929,17 @@ impl CaptureApp {
                             self.history_loaded = false;
                             self.last_recorded_video = Some(path.clone());
                             self.set_status(format!("Đã lưu video: {}", path.display()));
-                            if !(self.floating_bar_active && FloatingRecordBar::is_supported())
+                            if !(self.floating_bar_active && self.floating_bar.is_available())
                                 && self.hidden_for_record
                             {
-                                self.hidden_for_record = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                                self.restore_from_hidden_for_record(ctx);
                             }
                         }
                         Err(e) => {
                             self.floating_bar_active = false;
                             self.floating_bar.hide();
                             if self.hidden_for_record {
-                                self.hidden_for_record = false;
-                                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                                self.restore_from_hidden_for_record(ctx);
                             }
                             if self.compact_bar {
                                 self.exit_compact_bar(ctx);
@@ -1814,6 +1997,11 @@ impl CaptureApp {
             let (_, cfg) = self.pending_record.take().unwrap();
             self.start_recording_async(ctx, cfg);
         }
+        if !self.stopping_record
+            && self.recorder.as_ref().is_some_and(|r| r.is_finished())
+        {
+            self.stop_recording(ctx);
+        }
         self.sync_floating_bar(ctx);
     }
 
@@ -1825,13 +2013,11 @@ impl CaptureApp {
     ) -> (Vec2, Pos2) {
         let ctx_scale = ctx.pixels_per_point().max(1.0);
         if let Some(mon) = self.monitors.get(monitor_index) {
-            let mon_scale = if mon.scale.is_finite() && mon.scale > 0.5 {
-                mon.scale
-            } else {
-                ctx_scale
-            };
-            let w = (mon.width.max(image.width()) as f32 / mon_scale).max(320.0);
-            let h = (mon.height.max(image.height()) as f32 / mon_scale).max(240.0);
+            // egui-winit multiplies both OuterPosition and InnerSize by the active
+            // viewport's pixels_per_point (`ctx_scale`), so divide all physical monitor
+            // coordinates by `ctx_scale` consistently for mixed-DPI multi-monitor setups.
+            let w = (mon.width.max(image.width()) as f32 / ctx_scale).max(320.0);
+            let h = (mon.height.max(image.height()) as f32 / ctx_scale).max(240.0);
             let x = mon.x as f32 / ctx_scale;
             let y = mon.y as f32 / ctx_scale;
             (Vec2::new(w, h), Pos2::new(x, y))
@@ -1850,24 +2036,33 @@ impl CaptureApp {
         let Some(overlay) = self.overlay.take() else {
             return;
         };
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+        let will_hide_for_scroll = matches!(overlay.purpose, OverlayPurpose::Scroll) && rect.is_some();
         let will_hide_for_record = matches!(overlay.purpose, OverlayPurpose::Record)
             && rect.is_some()
             && self.auto_collapse_on_record
-            && self.settings.countdown_seconds == 0;
-        if self.compact_bar {
-            if !will_hide_for_record {
-                self.enter_compact_bar(ctx);
-            }
+            && (self.settings.countdown_seconds == 0 || self.floating_bar.is_available());
+        let will_stay_hidden = will_hide_for_scroll || will_hide_for_record;
+
+        if will_hide_for_scroll {
+            self.overlay_pending_restore_normal = true;
+            self.hide_for_capture(ctx);
         } else {
-            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(980.0, 640.0)));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1320.0, 860.0)));
-            if !will_hide_for_record {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            if self.compact_bar {
+                if !will_stay_hidden {
+                    self.capturing_screen = false;
+                    crate::platform::show_window_after_capture(self.main_hwnd, true);
+                    self.enter_compact_bar(ctx);
+                }
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(980.0, 640.0)));
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(1320.0, 860.0)));
+                if !will_stay_hidden {
+                    self.restore_after_capture(ctx, true);
+                }
             }
         }
         let Some(rect) = rect else {
@@ -1897,13 +2092,15 @@ impl CaptureApp {
             }
             OverlayPurpose::Scroll => {
                 let monitor_index = overlay.monitor_index;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 let cancel_flag = Arc::new(AtomicBool::new(false));
+                // Flush GetAsyncKeyState(VK_ESCAPE) sticky bit from any prior Esc press.
+                let _ = crate::platform::is_escape_pressed();
                 self.scroll_cancel = Some(cancel_flag.clone());
                 let tx = self.tx.clone();
                 let ctx2 = ctx.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(Duration::from_millis(150));
+                    crate::platform::dwm_flush();
                     let tx_progress = tx.clone();
                     let result = capture::scrolling_capture_cancellable(
                         monitor_index,
@@ -2129,13 +2326,24 @@ impl CaptureApp {
                 }
                 ui.separator();
                 ui.label("Độ trễ:");
-                ui.add(
-                    egui::Slider::new(&mut self.settings.delay_seconds, 0..=10).suffix(" giây"),
-                );
-                ui.checkbox(
-                    &mut self.settings.hide_app_before_capture,
-                    "Ẩn ứng dụng khi chụp",
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.settings.delay_seconds, 0..=10)
+                            .suffix(" giây"),
+                    )
+                    .changed()
+                {
+                    let _ = self.settings.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.hide_app_before_capture,
+                        "Ẩn ứng dụng khi chụp",
+                    )
+                    .changed()
+                {
+                    let _ = self.settings.save();
+                }
             });
         });
 
@@ -3457,8 +3665,16 @@ impl CaptureApp {
                 if self.settings.ffmpeg_path != self.ffmpeg_checked_path {
                     self.refresh_ffmpeg_version(&ctx);
                 }
+                let bindings = hotkey_bindings_from_settings(&self.settings);
+                self.platform.rebind(&bindings);
                 match self.settings.save() {
-                    Ok(()) => self.set_status("Đã lưu cài đặt"),
+                    Ok(()) => {
+                        if self.platform.status.is_empty() {
+                            self.set_status("Đã lưu cài đặt");
+                        } else {
+                            self.set_status(format!("Đã lưu cài đặt · {}", self.platform.status));
+                        }
+                    }
                     Err(e) => self.set_error(format!("Lưu cài đặt lỗi: {e:#}")),
                 }
                 self.preview_dirty = true;
@@ -3884,7 +4100,11 @@ impl CaptureApp {
                             }
                         }
                         if ui.button("Lưu thành…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
+                            && let Some(mut path) = rfd::FileDialog::new()
+                                .add_filter("PNG (*.png)", &["png"])
+                                .add_filter("JPEG (*.jpg, *.jpeg)", &["jpg", "jpeg"])
+                                .add_filter("WebP (*.webp)", &["webp"])
+                                .add_filter("BMP (*.bmp)", &["bmp"])
                                 .set_file_name(format!(
                                     "PhuDong.{}",
                                     self.settings.image_format.extension()
@@ -3892,14 +4112,36 @@ impl CaptureApp {
                                 .save_file()
                             && let Some(img) = self.export_image()
                         {
-                            match tools::save_image(
-                                &img,
-                                &path,
-                                self.settings.image_format,
-                                self.settings.jpeg_quality,
-                            ) {
-                                Ok(()) => self.set_status(format!("Đã lưu {}", path.display())),
-                                Err(e) => self.set_error(format!("Lưu lỗi: {e:#}")),
+                            if img.width() == 0 || img.height() == 0 {
+                                self.set_error("Ảnh chụp rỗng (0×0 px), không thể lưu");
+                            } else {
+                                if path.extension().is_none() {
+                                    path.set_extension(self.settings.image_format.extension());
+                                }
+                                let fmt = match path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .as_deref()
+                                {
+                                    Some("png") => ImageFormat::Png,
+                                    Some("jpg") | Some("jpeg") => ImageFormat::Jpeg,
+                                    Some("webp") => ImageFormat::WebP,
+                                    Some("bmp") => ImageFormat::Bmp,
+                                    _ => self.settings.image_format,
+                                };
+                                match tools::save_image(
+                                    &img,
+                                    &path,
+                                    fmt,
+                                    self.settings.jpeg_quality,
+                                ) {
+                                    Ok(()) => {
+                                        self.history_loaded = false;
+                                        self.set_status(format!("Đã lưu {}", path.display()));
+                                    }
+                                    Err(e) => self.set_error(format!("Lưu lỗi: {e:#}")),
+                                }
                             }
                         }
                         if ui.button("Sao chép").clicked()
@@ -4441,6 +4683,10 @@ impl CaptureApp {
             }
         }
         for img in to_save {
+            if img.width() == 0 || img.height() == 0 {
+                self.set_error("Ảnh ghim rỗng (0×0 px), không thể lưu");
+                continue;
+            }
             let path = self
                 .settings
                 .output_path("pin", self.settings.image_format.extension());
@@ -4478,8 +4724,7 @@ impl CaptureApp {
             if self.compact_bar {
                 self.exit_compact_bar(ctx);
             }
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.restore_after_capture(ctx, true);
             self.set_status(format!("Đã mở ảnh ghim #{} vào trình sửa", id + 1));
         }
     }
@@ -4854,29 +5099,15 @@ fn draw_annotation_preview(
     }
 }
 
-impl eframe::App for CaptureApp {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if let Some(text) = crate::platform::take_pending_unicode_text() {
-            raw_input.events.push(egui::Event::Text(text));
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let theme_key = (self.settings.dark_mode, self.settings.accent);
-        if self.applied_theme != Some(theme_key) {
-            let tokens = self.tokens();
-            apply_ant_theme(&ctx, &tokens);
-            self.applied_theme = Some(theme_key);
-        }
-        let tokens = self.tokens();
-
+impl CaptureApp {
+    fn ensure_window_hooks(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if !self.unicode_hook_installed {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(handle) = frame.window_handle()
                 && let RawWindowHandle::Win32(win) = handle.as_raw()
             {
                 let hwnd = win.hwnd.get();
+                self.main_hwnd = hwnd;
                 let repaint_ctx = ctx.clone();
                 crate::platform::install_unicode_input_hook(hwnd, move || {
                     repaint_ctx.request_repaint();
@@ -4884,7 +5115,10 @@ impl eframe::App for CaptureApp {
             }
             self.unicode_hook_installed = true;
         }
-        self.poll_events(&ctx);
+    }
+
+    fn update_webcam_and_child_viewports(&mut self, ctx: &egui::Context) {
+        let tokens = self.tokens();
         let live_webcam_visible = self.webcam_bubble_float
             || (!self.hidden_for_record && !self.compact_bar && self.page == Page::Record);
         if self.webcam_preview.is_some() {
@@ -4915,7 +5149,7 @@ impl eframe::App for CaptureApp {
                         },
                     );
                 } else {
-                    self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", &img));
+                    self.webcam_preview_tex = Some(load_texture(ctx, "webcam-preview", &img));
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -4960,45 +5194,18 @@ impl eframe::App for CaptureApp {
                             },
                         );
                     } else {
-                        self.webcam_preview_tex = Some(load_texture(&ctx, "webcam-preview", img));
+                        self.webcam_preview_tex = Some(load_texture(ctx, "webcam-preview", img));
                     }
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.pending_record.is_some() || self.starting_record || self.stopping_record {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        if ui.input(|i| i.viewport().close_requested())
-            && self.settings.minimize_to_tray
-            && !self.quitting
-            && self.overlay.is_none()
-        {
-            if !self.webcam_bubble_float && self.webcam_preview.is_some() {
-                self.stop_webcam_preview();
-            }
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.set_status("Ứng dụng vẫn chạy trong khay hệ thống. Nhấn PrintScreen để chụp.");
+        if self.capturing_screen || self.overlay.is_some() {
             return;
         }
-        if self.overlay.is_some() {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| self.overlay_ui(ui));
-            return;
-        }
-        if self.scroll_cancel.is_some()
-            && self.overlay.is_none()
-            && ui.input(|i| i.key_pressed(Key::Escape))
-            && let Some(flag) = &self.scroll_cancel
-        {
-            flag.store(true, Ordering::Relaxed);
-            self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
-        }
-        self.render_pinned_windows(&ctx);
+
+        self.render_pinned_windows(ctx);
         if self.webcam_bubble_float
             && let Some(tex) = self.webcam_preview_tex.clone()
         {
@@ -5053,8 +5260,84 @@ impl eframe::App for CaptureApp {
                 self.webcam_bubble_float = false;
             }
         }
+    }
+}
+
+impl eframe::App for CaptureApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(text) = crate::platform::take_pending_unicode_text() {
+            raw_input.events.push(egui::Event::Text(text));
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.ensure_window_hooks(ctx, frame);
+        self.poll_events(ctx);
+
+        if self.scroll_cancel.is_some()
+            && self.overlay.is_none()
+            && crate::platform::is_escape_pressed()
+            && let Some(flag) = &self.scroll_cancel
+        {
+            flag.store(true, Ordering::Relaxed);
+            self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
+        }
+
+        self.update_webcam_and_child_viewports(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.minimize_to_tray
+            && !self.quitting
+            && self.overlay.is_none()
+        {
+            if !self.webcam_bubble_float && self.webcam_preview.is_some() {
+                self.stop_webcam_preview();
+            }
+            self.hidden_for_record = false;
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.set_status("Ứng dụng vẫn chạy trong khay hệ thống. Nhấn PrintScreen để chụp.");
+        }
+
+        if self.pending_record.is_some()
+            || self.starting_record
+            || self.stopping_record
+            || self.recorder.is_some()
+            || self.scroll_cancel.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.ensure_window_hooks(&ctx, frame);
+        let theme_key = (self.settings.dark_mode, self.settings.accent);
+        if self.applied_theme != Some(theme_key) {
+            let tokens = self.tokens();
+            apply_ant_theme(&ctx, &tokens);
+            self.applied_theme = Some(theme_key);
+        }
+        let tokens = self.tokens();
+
+        if self.overlay.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| self.overlay_ui(ui));
+            return;
+        }
+        if self.scroll_cancel.is_some()
+            && self.overlay.is_none()
+            && ui.input(|i| i.key_pressed(Key::Escape))
+            && let Some(flag) = &self.scroll_cancel
+        {
+            flag.store(true, Ordering::Relaxed);
+            self.set_status("Đang dừng chụp cuộn & ghép các khung đã chụp…");
+        }
         if self.compact_bar {
-            if self.compact_bar_settle > 0 {
+            if self.compact_bar_settle > 0 && !self.capturing_screen {
                 if ui.input(|i| i.pointer.any_down()) {
                     // User started interacting/dragging: stop settling immediately so we never snap back.
                     self.compact_bar_settle = 0;
@@ -5102,11 +5385,6 @@ impl eframe::App for CaptureApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.compact_bar_ui(ui));
-            return;
-        }
-        if self.hidden_for_record {
-            // Main studio window is hidden during recording (or post-recording floating bar);
-            // skip expensive Ant Design panel layout while invisible.
             return;
         }
 
@@ -5505,6 +5783,9 @@ impl eframe::App for CaptureApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_webcam_preview();
+        if let Some(h) = self.pending_webcam_stop.take() {
+            h.stop();
+        }
         if let Some(rec) = self.recorder.take() {
             let _ = rec.stop();
         }
@@ -5514,5 +5795,8 @@ impl eframe::App for CaptureApp {
 impl Drop for CaptureApp {
     fn drop(&mut self) {
         self.stop_webcam_preview();
+        if let Some(h) = self.pending_webcam_stop.take() {
+            h.stop();
+        }
     }
 }

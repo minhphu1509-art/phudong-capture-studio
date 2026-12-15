@@ -63,12 +63,18 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(target_os = "windows")]
+const WM_APP_SHOW_MAIN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 42;
+
+#[cfg(target_os = "windows")]
+static SHOW_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
-    use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM,
     };
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
     use windows::core::w;
 
     unsafe {
@@ -77,8 +83,9 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(handle);
                     if let Ok(hwnd) = FindWindowW(None, w!("PhuDong Capture Studio")) {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(hwnd);
+                        // Post a custom message handled by our WndProc so the running instance
+                        // restores through AppCommand::Show without desyncing winit's VISIBLE flag.
+                        let _ = PostMessageW(Some(hwnd), WM_APP_SHOW_MAIN, WPARAM(0), LPARAM(0));
                     }
                     return None;
                 }
@@ -87,6 +94,113 @@ pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             Err(_) => Some(SingleInstanceGuard(HANDLE::default())),
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_show_request() -> bool {
+    false
+}
+
+/// Synchronously hides the given top-level Win32 window for clean screen capture,
+/// disabling DWM fade-out transitions and flushing the DWM compositor.
+#[cfg(target_os = "windows")]
+pub fn hide_window_for_capture(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_HIDE, SetWindowDisplayAffinity, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        let disable_transitions: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &disable_transitions as *const _ as *const _,
+            std::mem::size_of_val(&disable_transitions) as u32,
+        );
+        if floating_bar_win::is_supported() {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        let _ = DwmFlush();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn hide_window_for_capture(_hwnd: isize) {}
+
+/// Synchronously restores a window hidden by `hide_window_for_capture`.
+/// Calling Win32 `ShowWindow(SW_SHOW)` directly ensures the window is never left
+/// stuck hidden even if winit's cached `WindowFlags::VISIBLE` was out of sync.
+#[cfg(target_os = "windows")]
+pub fn show_window_after_capture(hwnd: isize, focus: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SW_SHOW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow, WDA_NONE,
+    };
+
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        if floating_bar_win::is_supported() {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        if focus {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        let enable_transitions: i32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &enable_transitions as *const _ as *const _,
+            std::mem::size_of_val(&enable_transitions) as u32,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn show_window_after_capture(_hwnd: isize, _focus: bool) {}
+
+/// Waits for the Windows Desktop Window Manager to finish composing the next frame.
+#[cfg(target_os = "windows")]
+pub fn dwm_flush() {
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn dwm_flush() {}
+
+/// Returns true if the Escape key is currently pressed or was pressed since the last call.
+#[cfg(target_os = "windows")]
+pub fn is_escape_pressed() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    let state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 };
+    (state & 0x8001) != 0
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_escape_pressed() -> bool {
+    false
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -329,15 +443,27 @@ mod unicode_hook {
     ) -> LRESULT {
         let key = hwnd.0 as isize;
         let prev_proc = {
-            let guard = state().lock().unwrap();
+            let guard = state().lock().unwrap_or_else(|e| e.into_inner());
             guard.windows.get(&key).map(|e| e.prev_proc).unwrap_or(0)
         };
 
+        if msg == super::WM_APP_SHOW_MAIN {
+            super::SHOW_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+            let repaint_cb = {
+                let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                guard.windows.get(&key).map(|e| e.on_text.clone())
+            };
+            if let Some(cb) = repaint_cb {
+                cb();
+            }
+            return LRESULT(0);
+        }
+
         match msg {
             WM_NCDESTROY => {
-                if let Ok(mut guard) = state().lock() {
-                    guard.windows.remove(&key);
-                }
+                let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                guard.windows.remove(&key);
+                drop(guard);
                 return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
@@ -358,20 +484,22 @@ mod unicode_hook {
                 let is_process_key = vk == VK_PROCESSKEY.0;
                 let is_control_key =
                     vk == VK_BACK.0 || vk == VK_RETURN.0 || vk == VK_TAB.0 || vk == VK_ESCAPE.0;
-                if let Ok(mut guard) = state().lock()
-                    && let Some(entry) = guard.windows.get_mut(&key)
                 {
-                    entry
-                        .pairing
-                        .on_keydown(next_belongs, is_process_key, is_control_key);
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.windows.get_mut(&key) {
+                        entry
+                            .pairing
+                            .on_keydown(next_belongs, is_process_key, is_control_key);
+                    }
                 }
                 return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
             }
             WM_DEADCHAR | WM_SYSDEADCHAR => {
-                if let Ok(mut guard) = state().lock()
-                    && let Some(entry) = guard.windows.get_mut(&key)
                 {
-                    entry.pairing.on_deadchar();
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.windows.get_mut(&key) {
+                        entry.pairing.on_deadchar();
+                    }
                 }
                 return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
             }
@@ -381,7 +509,7 @@ mod unicode_hook {
                     .map(|m| matches!(m.message, WM_CHAR | WM_SYSCHAR))
                     .unwrap_or(false);
                 let (forward_to_winit, repaint_cb) = {
-                    let mut guard = state().lock().unwrap();
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
                     let (buffer_unit, forward, cb) = match guard.windows.get_mut(&key) {
                         Some(entry) => {
                             let (buf, fwd) = entry.pairing.on_char(unit, more_char_coming);
@@ -405,33 +533,34 @@ mod unicode_hook {
                 return LRESULT(0);
             }
             WM_IME_STARTCOMPOSITION => {
-                if let Ok(mut guard) = state().lock()
-                    && let Some(entry) = guard.windows.get_mut(&key)
                 {
-                    entry.ime_composing = true;
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.windows.get_mut(&key) {
+                        entry.ime_composing = true;
+                    }
                 }
                 return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
             }
             WM_IME_ENDCOMPOSITION => {
-                if let Ok(mut guard) = state().lock()
-                    && let Some(entry) = guard.windows.get_mut(&key)
                 {
-                    entry.ime_composing = false;
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = guard.windows.get_mut(&key) {
+                        entry.ime_composing = false;
+                    }
                 }
                 return unsafe { call_prev(prev_proc, hwnd, msg, wparam, lparam) };
             }
             WM_IME_COMPOSITION => {
                 let has_result = (lparam.0 as u32 & GCS_RESULTSTR.0) != 0;
-                let is_composing = state()
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.windows.get(&key).map(|e| e.ime_composing))
-                    .unwrap_or(true);
+                let is_composing = {
+                    let guard = state().lock().unwrap_or_else(|e| e.into_inner());
+                    guard.windows.get(&key).map(|e| e.ime_composing).unwrap_or(true)
+                };
                 if has_result && !is_composing {
                     let units = unsafe { read_ime_result_utf16(hwnd) };
                     if !units.is_empty() {
                         let repaint_cb = {
-                            let mut guard = state().lock().unwrap();
+                            let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
                             let mut pushed_any = false;
                             for unit in units {
                                 if guard.buffer.push_utf16(unit) {
@@ -453,7 +582,7 @@ mod unicode_hook {
             }
             WM_IME_CHAR => {
                 let repaint_cb = {
-                    let mut guard = state().lock().unwrap();
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
                     let pushed = guard.buffer.push_utf16(wparam.0 as u16);
                     if pushed {
                         guard.windows.get(&key).map(|e| e.on_text.clone())
@@ -471,7 +600,7 @@ mod unicode_hook {
                     return LRESULT(1);
                 }
                 let repaint_cb = {
-                    let mut guard = state().lock().unwrap();
+                    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
                     let pushed = guard.buffer.push_utf32(wparam.0 as u32);
                     if pushed {
                         guard.windows.get(&key).map(|e| e.on_text.clone())
@@ -494,7 +623,7 @@ mod unicode_hook {
         if hwnd == 0 {
             return;
         }
-        let mut guard = state().lock().unwrap();
+        let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
         if guard.windows.contains_key(&hwnd) {
             return;
         }
@@ -742,6 +871,9 @@ mod inner {
 
         pub fn poll(&self) -> Vec<AppCommand> {
             let mut out = Vec::new();
+            if super::take_show_request() {
+                out.push(AppCommand::Show);
+            }
             while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
                 if event.state == HotKeyState::Pressed
                     && let Some((_, cmd)) =
@@ -917,6 +1049,7 @@ pub enum FloatingBarAction {
     ExpandStudio,
     Dismiss,
     CancelCountdown,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1249,7 +1382,7 @@ mod floating_bar_win {
         compute_floating_bar_layout, hit_test_button, scale_px,
     };
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::sync::{Arc, Mutex, OnceLock};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1416,12 +1549,25 @@ mod floating_bar_win {
         windows_build_number() >= 19041
     }
 
+    fn clamp_bar_pos(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        (mx, my, mw, mh): (i32, i32, i32, i32),
+    ) -> (i32, i32) {
+        let max_x = (mx + mw - w).max(mx);
+        let max_y = (my + mh - h).max(my);
+        (x.clamp(mx, max_x), y.clamp(my, max_y))
+    }
+
     struct SharedState {
         desired: FloatingBarState,
     }
 
     struct WndState {
         shared: Arc<Mutex<SharedState>>,
+        available: Arc<AtomicBool>,
         action_tx: Sender<FloatingBarAction>,
         on_action: Arc<dyn Fn() + Send + Sync>,
         current: FloatingBarState,
@@ -1461,12 +1607,12 @@ mod floating_bar_win {
 
             if !self.visible {
                 let (x, y) = if let Some((ux, uy)) = self.user_pos {
-                    (ux, uy)
+                    clamp_bar_pos(ux, uy, w, h, self.current.monitor_rect)
                 } else {
                     let (mx, my, mw, _mh) = self.current.monitor_rect;
                     let cx = mx + ((mw - w) / 2).max(12);
                     let cy = my + scale_px(12.0, self.current.scale);
-                    (cx, cy)
+                    clamp_bar_pos(cx, cy, w, h, self.current.monitor_rect)
                 };
                 let _ = unsafe {
                     SetWindowPos(
@@ -1481,25 +1627,62 @@ mod floating_bar_win {
                 };
                 let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
                 // Apply WDA_EXCLUDEFROMCAPTURE after ShowWindow so DWM + WGC exclude this GDI
-                // window completely (100% invisible, never black). If unsupported/failed, hide.
+                // window completely (100% invisible, never black). If unsupported/failed, hide
+                // and notify the app so it can fall back to showing the main window.
                 if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
                     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                     self.visible = false;
+                    self.available.store(false, Ordering::Release);
+                    let _ = self.action_tx.send(FloatingBarAction::Unavailable);
+                    (self.on_action)();
                     return;
                 }
                 self.visible = true;
             } else if size_changed {
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        w,
-                        h,
-                        SWP_NOMOVE | SWP_NOACTIVATE,
-                    )
-                };
+                let mut wr = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok() {
+                    let (cx, cy) = clamp_bar_pos(wr.left, wr.top, w, h, self.current.monitor_rect);
+                    if cx != wr.left || cy != wr.top {
+                        if self.user_pos.is_some() {
+                            self.user_pos = Some((cx, cy));
+                        }
+                        let _ = unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                cx,
+                                cy,
+                                w,
+                                h,
+                                SWP_NOACTIVATE,
+                            )
+                        };
+                    } else {
+                        let _ = unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                w,
+                                h,
+                                SWP_NOMOVE | SWP_NOACTIVATE,
+                            )
+                        };
+                    }
+                } else {
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOACTIVATE,
+                        )
+                    };
+                }
             }
             unsafe {
                 InvalidateRect(hwnd.0, std::ptr::null(), 0);
@@ -1951,6 +2134,7 @@ mod floating_bar_win {
     pub struct FloatingRecordBar {
         shared: Arc<Mutex<SharedState>>,
         hwnd_raw: Arc<AtomicIsize>,
+        available: Arc<AtomicBool>,
         action_rx: Receiver<FloatingBarAction>,
         last_sent: Option<FloatingBarState>,
     }
@@ -1960,18 +2144,26 @@ mod floating_bar_win {
             is_supported()
         }
 
+        pub fn is_available(&self) -> bool {
+            self.available.load(Ordering::Acquire)
+        }
+
         pub fn new(on_action: impl Fn() + Send + Sync + 'static) -> Self {
             let shared = Arc::new(Mutex::new(SharedState {
                 desired: FloatingBarState::default(),
             }));
             let hwnd_raw = Arc::new(AtomicIsize::new(0));
+            let available = Arc::new(AtomicBool::new(is_supported()));
             let (action_tx, action_rx) = channel();
 
             if is_supported() {
                 let shared2 = shared.clone();
                 let hwnd_raw2 = hwnd_raw.clone();
+                let available2 = available.clone();
                 let on_action: Arc<dyn Fn() + Send + Sync> = Arc::new(on_action);
-                std::thread::Builder::new()
+                let action_tx_fail = action_tx.clone();
+                let on_action_fail = on_action.clone();
+                let spawn_res = std::thread::Builder::new()
                     .name("phudong-floating-bar".into())
                     .spawn(move || unsafe {
                         let class_name = w!("PhuDongFloatingRecordBar");
@@ -1999,6 +2191,9 @@ mod floating_bar_win {
                             Some(HINSTANCE::default()),
                             None,
                         ) else {
+                            available2.store(false, Ordering::Release);
+                            let _ = action_tx.send(FloatingBarAction::Unavailable);
+                            (on_action)();
                             return;
                         };
 
@@ -2013,6 +2208,7 @@ mod floating_bar_win {
 
                         let boxed = Box::new(WndState {
                             shared: shared2,
+                            available: available2,
                             action_tx,
                             on_action,
                             current: FloatingBarState::default(),
@@ -2037,13 +2233,18 @@ mod floating_bar_win {
                             DispatchMessageW(&msg);
                         }
                         hwnd_raw2.store(0, Ordering::Release);
-                    })
-                    .ok();
+                    });
+                if spawn_res.is_err() {
+                    available.store(false, Ordering::Release);
+                    let _ = action_tx_fail.send(FloatingBarAction::Unavailable);
+                    (on_action_fail)();
+                }
             }
 
             Self {
                 shared,
                 hwnd_raw,
+                available,
                 action_rx,
                 last_sent: None,
             }
@@ -2098,6 +2299,9 @@ mod floating_bar_win {
 
     impl FloatingRecordBar {
         pub fn is_supported() -> bool {
+            false
+        }
+        pub fn is_available(&self) -> bool {
             false
         }
         pub fn new(_on_action: impl Fn() + Send + Sync + 'static) -> Self {

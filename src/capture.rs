@@ -321,13 +321,17 @@ fn capture_xcap_window(window: &xcap::Window) -> Result<RgbaImage> {
     match window.capture_image() {
         Ok(raw) => {
             let cleaned = trim_transparent_border(normalize_capture_alpha(raw));
-            if !is_all_black(&cleaned) {
+            if cleaned.width() > 0 && cleaned.height() > 0 && !is_all_black(&cleaned) {
                 return Ok(cleaned);
             }
-            // Fallback to monitor crop if WGC returned an all-black frame
+            // Fallback to monitor crop if WGC returned an empty or all-black frame
             // (e.g. hardware-accelerated Chrome/Edge/Electron window).
-            capture_window_from_monitor_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
-                .or(Ok(cleaned))
+            match capture_window_from_monitor_bounds(bounds.0, bounds.1, bounds.2, bounds.3) {
+                Ok(img) if img.width() > 0 && img.height() > 0 => Ok(img),
+                Ok(_) | Err(_) if cleaned.width() > 0 && cleaned.height() > 0 => Ok(cleaned),
+                Ok(_) => bail!("Chụp cửa sổ thất bại: ảnh chụp rỗng (0x0)"),
+                Err(err) => Err(err).context("Chụp cửa sổ thất bại: ảnh chụp rỗng (0x0)"),
+            }
         }
         Err(err) => capture_window_from_monitor_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
             .with_context(|| format!("Chụp cửa sổ thất bại: {err}")),

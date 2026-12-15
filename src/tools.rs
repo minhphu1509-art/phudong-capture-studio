@@ -1,7 +1,7 @@
 use crate::settings::ImageFormat;
 use anyhow::{Context, Result, bail};
 use image::{DynamicImage, ImageFormat as ImgFmt, Rgba, RgbaImage, imageops};
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 
 fn flatten_on_white(img: &RgbaImage) -> RgbaImage {
@@ -13,19 +13,34 @@ fn flatten_on_white(img: &RgbaImage) -> RgbaImage {
     out
 }
 
-pub fn save_image(img: &RgbaImage, path: &Path, format: ImageFormat, quality: u8) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn temp_sibling_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_string());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".{file_name}.tmp.{}.{nanos}", std::process::id());
+    match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
     }
+}
+
+pub fn save_image(img: &RgbaImage, path: &Path, format: ImageFormat, quality: u8) -> Result<()> {
+    if img.width() == 0 || img.height() == 0 {
+        bail!("Ảnh chụp rỗng (0x0), không thể lưu tệp");
+    }
+    let mut buf = Vec::new();
     match format {
         ImageFormat::Jpeg => {
             // JPEG has no alpha. Flatten on white instead of dropping alpha,
             // which previously turned transparent rounded corners black.
             let rgb = DynamicImage::ImageRgba8(flatten_on_white(img)).to_rgb8();
-            let file = std::fs::File::create(path)?;
-            let mut writer = std::io::BufWriter::new(file);
             let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                &mut writer,
+                &mut buf,
                 quality.clamp(40, 100),
             );
             rgb.write_with_encoder(encoder)?;
@@ -34,22 +49,75 @@ pub fn save_image(img: &RgbaImage, path: &Path, format: ImageFormat, quality: u8
             // PNG is lossless at every compression level. Best compression
             // only trades a little save time for a smaller file; pixels and
             // text edges remain exact.
-            let file = std::fs::File::create(path)?;
-            let writer = std::io::BufWriter::new(file);
             let encoder = image::codecs::png::PngEncoder::new_with_quality(
-                writer,
+                &mut buf,
                 image::codecs::png::CompressionType::Best,
                 image::codecs::png::FilterType::Adaptive,
             );
             img.write_with_encoder(encoder)?;
         }
         ImageFormat::WebP => {
-            let file = std::fs::File::create(path)?;
-            let writer = std::io::BufWriter::new(file);
-            let encoder = image::codecs::webp::WebPEncoder::new_lossless(writer);
+            let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut buf);
             img.write_with_encoder(encoder)?;
         }
-        ImageFormat::Bmp => flatten_on_white(img).save_with_format(path, ImgFmt::Bmp)?,
+        ImageFormat::Bmp => {
+            let flat = flatten_on_white(img);
+            let mut cursor = Cursor::new(&mut buf);
+            flat.write_to(&mut cursor, ImgFmt::Bmp)?;
+        }
+    }
+    if buf.is_empty() {
+        bail!("Dữ liệu ảnh sau khi mã hóa bị rỗng");
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = temp_sibling_path(path);
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(&buf)?;
+        file.flush()?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Không ghi được tệp ảnh {}", path.display()));
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        let mut replaced = false;
+        if path.exists() {
+            for _ in 0..3 {
+                if std::fs::remove_file(path).is_ok() && std::fs::rename(&tmp_path, path).is_ok() {
+                    replaced = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+        if !replaced {
+            let existed_before = path.exists();
+            let direct_res = (|| -> Result<()> {
+                let mut file = std::fs::File::create(path)?;
+                file.write_all(&buf)?;
+                file.flush()?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Err(err) = direct_res {
+                if !existed_before
+                    && std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) == 0
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err).with_context(|| {
+                    format!("Không thể lưu tệp ảnh {} ({rename_err})", path.display())
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -406,6 +474,72 @@ mod tests {
         let loaded = image::open(&path).unwrap().to_rgba8();
         let _ = std::fs::remove_file(path);
         assert_eq!(loaded.as_raw(), img.as_raw());
+    }
+
+    #[test]
+    fn save_image_handles_bare_relative_filename() {
+        let img = RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]));
+        let filename = format!("phudong-bare-rel-{}.png", std::process::id());
+        let path = Path::new(&filename);
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let res = save_image(&img, path, ImageFormat::Png, 95);
+        let _ = std::fs::remove_file(path);
+        assert!(res.is_ok(), "save_image failed for bare relative path: {:?}", res.err());
+    }
+
+    #[test]
+    fn save_image_rejects_empty_image_without_creating_file() {
+        let empty = RgbaImage::new(0, 0);
+        let path = std::env::temp_dir().join(format!(
+            "phudong-empty-image-{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let err = save_image(&empty, &path, ImageFormat::Png, 95);
+        assert!(err.is_err(), "expected error for 0x0 image");
+        assert!(
+            !path.exists(),
+            "0x0 image must not leave a file behind at {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn save_image_writes_all_formats_non_empty_and_overwrites() {
+        let mut img = RgbaImage::new(16, 12);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgba([(x * 15) as u8, (y * 20) as u8, 180, 255]);
+        }
+        let cases = [
+            (ImageFormat::Png, "png"),
+            (ImageFormat::Jpeg, "jpg"),
+            (ImageFormat::WebP, "webp"),
+            (ImageFormat::Bmp, "bmp"),
+        ];
+        for (fmt, ext) in cases {
+            let path = std::env::temp_dir().join(format!(
+                "phudong-fmt-test-{}.{ext}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&path);
+            save_image(&img, &path, fmt, 92).unwrap();
+            let size1 = std::fs::metadata(&path).unwrap().len();
+            assert!(size1 > 0, "first save for {ext} produced 0-byte file");
+            let decoded1 = image::open(&path).unwrap();
+            assert_eq!(decoded1.width(), 16);
+            assert_eq!(decoded1.height(), 12);
+
+            // Overwrite existing file cleanly.
+            let img2 = RgbaImage::from_pixel(24, 18, Rgba([40, 120, 220, 255]));
+            save_image(&img2, &path, fmt, 92).unwrap();
+            let size2 = std::fs::metadata(&path).unwrap().len();
+            assert!(size2 > 0, "overwrite save for {ext} produced 0-byte file");
+            let decoded2 = image::open(&path).unwrap();
+            assert_eq!(decoded2.width(), 24);
+            assert_eq!(decoded2.height(), 18);
+
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     #[test]

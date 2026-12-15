@@ -330,7 +330,7 @@ impl Settings {
     }
     pub fn save(&self) -> anyhow::Result<()> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(path, serde_json::to_string_pretty(self)?)?;

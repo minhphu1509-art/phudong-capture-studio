@@ -77,6 +77,9 @@ impl RecorderHandle {
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
     }
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.is_finished())
+    }
     pub fn is_laser_enabled(&self) -> bool {
         self.laser_enabled.load(Ordering::Relaxed)
     }
@@ -1202,7 +1205,7 @@ fn encoder_args(cfg: &RecordConfig, hw_encoder: Option<&str>) -> Vec<String> {
 }
 
 fn spawn_ffmpeg(ffmpeg: &Path, cfg: &RecordConfig, width: u32, height: u32) -> Result<Child> {
-    if let Some(parent) = cfg.output.parent() {
+    if let Some(parent) = cfg.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let mut cmd = hidden_command(ffmpeg);
@@ -1353,11 +1356,10 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
             .as_deref()
             .map(str::trim)
             .is_some_and(|s| !s.is_empty());
-    let (stop2, paused2, stats2, paused_total2, live_webcam2, laser_enabled2) = (
+    let (stop2, paused2, stats2, live_webcam2, laser_enabled2) = (
         stop.clone(),
         paused.clone(),
         stats.clone(),
-        paused_total.clone(),
         live_webcam.clone(),
         laser_enabled.clone(),
     );
@@ -1373,7 +1375,6 @@ pub fn start_recording(cfg: RecordConfig) -> Result<RecorderHandle> {
                 stop2,
                 paused2,
                 stats2,
-                paused_total2,
                 live_webcam2,
                 laser_enabled2,
             )
@@ -1409,7 +1410,6 @@ fn record_loop(
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     stats: Arc<Mutex<RecordStats>>,
-    paused_total: Arc<Mutex<Duration>>,
     live_webcam: Arc<Mutex<Option<RgbaImage>>>,
     laser_enabled: Arc<AtomicBool>,
 ) -> Result<PathBuf> {
@@ -1546,7 +1546,7 @@ fn record_loop(
             .map(|r| (r.x as i32, r.y as i32))
             .unwrap_or((0, 0));
         let mut slot_start = Instant::now();
-        let mut pause_begin: Option<Instant> = None;
+        let mut was_paused = false;
         let mut prev_buttons = (false, false);
         let mut ripples: Vec<(i32, i32, Instant, [u8; 3])> = Vec::new();
         let mut laser_points: Vec<(i32, i32, Instant)> = Vec::new();
@@ -1558,16 +1558,14 @@ fn record_loop(
         let mut write_failed = false;
         while !stop.load(Ordering::Relaxed) {
             if paused.load(Ordering::Relaxed) {
-                if pause_begin.is_none() {
-                    pause_begin = Some(Instant::now());
-                }
+                was_paused = true;
                 // Drain frames so the queue stays fresh.
                 while frames.try_recv().is_ok() {}
                 std::thread::sleep(Duration::from_millis(40));
                 continue;
             }
-            if let Some(t) = pause_begin.take() {
-                *lock_or_recover(&paused_total) += t.elapsed();
+            if was_paused {
+                was_paused = false;
                 slot_start = Instant::now();
             }
             if writer_failed.load(Ordering::Relaxed) {
@@ -1792,7 +1790,7 @@ fn record_webcam_only_loop(
         .filter(|d| !d.trim().is_empty())
         .context("Chưa chọn thiết bị Webcam để quay")?
         .clone();
-    if let Some(parent) = cfg.output.parent() {
+    if let Some(parent) = cfg.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let mut cmd = hidden_command(&ffmpeg);
@@ -1802,18 +1800,21 @@ fn record_webcam_only_loop(
     #[cfg(not(target_os = "windows"))]
     cmd.args(["-f", "v4l2", "-i", &device]);
 
-    let audio_dev = cfg
-        .audio_device
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && cfg.format != VideoFormat::Gif);
-    let has_audio = audio_dev.is_some();
-    if let Some(aud) = audio_dev {
-        #[cfg(target_os = "windows")]
-        cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("audio={aud}")]);
-        #[cfg(not(target_os = "windows"))]
-        cmd.args(["-f", "pulse", "-i", aud]);
+    let mut input_index = 1usize;
+    let mut audio_indices: Vec<usize> = Vec::new();
+    if cfg.format != VideoFormat::Gif {
+        for dev in [&cfg.audio_device, &cfg.audio_device_2] {
+            if let Some(aud) = dev.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                #[cfg(target_os = "windows")]
+                cmd.args(["-f", "dshow", "-rtbufsize", "100M", "-i", &format!("audio={aud}")]);
+                #[cfg(not(target_os = "windows"))]
+                cmd.args(["-f", "pulse", "-i", aud]);
+                audio_indices.push(input_index);
+                input_index += 1;
+            }
+        }
     }
+    let has_audio = !audio_indices.is_empty();
 
     let flip = if cfg.webcam_mirror { "hflip," } else { "" };
     if cfg.format == VideoFormat::Gif {
@@ -1824,7 +1825,19 @@ fn record_webcam_only_loop(
         cmd.args(["-vf", &vf]);
     } else {
         let vf = format!("{flip}pad=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1,format=yuv420p");
-        cmd.args(["-vf", &vf]);
+        if audio_indices.len() >= 2 {
+            let a0 = audio_indices[0];
+            let a1 = audio_indices[1];
+            let fc = format!(
+                "[0:v]{vf}[v];[{a0}:a][{a1}:a]amix=inputs=2:duration=shortest:dropout_transition=2[aout]"
+            );
+            cmd.args(["-filter_complex", &fc, "-map", "[v]", "-map", "[aout]"]);
+        } else {
+            cmd.args(["-vf", &vf, "-map", "0:v"]);
+            if let Some(ai) = audio_indices.first() {
+                cmd.args(["-map", &format!("{ai}:a")]);
+            }
+        }
     }
 
     let hw_encoder = if cfg.use_hw_encoder && cfg.format == VideoFormat::Mp4 {
@@ -2103,6 +2116,7 @@ pub fn download_ffmpeg(dest_dir: &Path) -> Result<PathBuf> {
     let target = dest_dir.join("ffmpeg.exe");
     #[cfg(target_os = "windows")]
     {
+        let escaped_target = target.display().to_string().replace('\'', "''");
         let script = format!(
             "$ErrorActionPreference='Stop'; \
              $zip = Join-Path $env:TEMP 'phudong-ffmpeg.zip'; \
@@ -2115,7 +2129,7 @@ pub fn download_ffmpeg(dest_dir: &Path) -> Result<PathBuf> {
              Copy-Item $exe.FullName '{}' -Force; \
              Remove-Item $zip -Force -ErrorAction SilentlyContinue; \
              Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue",
-            target.display()
+            escaped_target
         );
         let mut cmd = hidden_command("powershell");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script]);
@@ -2536,6 +2550,69 @@ mod tests {
         let (v2, a2) = parse_dshow_devices(legacy);
         assert_eq!(v2, vec!["Integrated Webcam"]);
         assert_eq!(a2, vec!["Internal Mic"]);
+    }
+
+    #[test]
+    fn handles_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WebcamPreviewHandle>();
+        assert_send::<RecorderHandle>();
+    }
+
+    #[test]
+    fn recorder_handle_pause_elapsed_and_is_finished() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn(move || -> Result<PathBuf> {
+            while !stop_bg.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(PathBuf::from("dummy.mp4"))
+        });
+        let mut handle = RecorderHandle {
+            stop: stop.clone(),
+            paused,
+            supports_pause: true,
+            stats: Arc::new(Mutex::new(RecordStats::default())),
+            live_webcam: Arc::new(Mutex::new(None)),
+            has_webcam: false,
+            laser_enabled: Arc::new(AtomicBool::new(false)),
+            output: PathBuf::from("dummy.mp4"),
+            started: Instant::now(),
+            paused_total: Arc::new(Mutex::new(Duration::ZERO)),
+            pause_started: None,
+            thread: Some(thread),
+        };
+        assert!(!handle.is_finished());
+
+        std::thread::sleep(Duration::from_millis(40));
+        handle.toggle_pause();
+        assert!(handle.is_paused());
+        let elapsed_at_pause = handle.elapsed();
+        std::thread::sleep(Duration::from_millis(80));
+        handle.toggle_pause();
+        assert!(!handle.is_paused());
+
+        let paused_total = *lock_or_recover(&handle.paused_total);
+        assert!(
+            paused_total >= Duration::from_millis(60) && paused_total < Duration::from_millis(200),
+            "unexpected paused_total: {paused_total:?}"
+        );
+        let elapsed_after_resume = handle.elapsed();
+        assert!(
+            elapsed_after_resume >= elapsed_at_pause.saturating_sub(Duration::from_millis(10))
+                && elapsed_after_resume <= elapsed_at_pause + Duration::from_millis(50),
+            "elapsed drifted across pause/resume: before={elapsed_at_pause:?}, after={elapsed_after_resume:?}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.is_finished());
+        let _ = handle.stop();
     }
 
     #[test]
