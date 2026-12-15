@@ -129,6 +129,7 @@ pub struct CaptureApp {
     webcam_preview: Option<WebcamPreviewHandle>,
     webcam_preview_tex: Option<TextureHandle>,
     webcam_bubble_float: bool,
+    webcam_bubble_excluded: bool,
     ffmpeg_downloading: bool,
     cached_ffmpeg_version: Option<String>,
     ffmpeg_checked_path: String,
@@ -227,6 +228,7 @@ impl CaptureApp {
             webcam_preview: None,
             webcam_preview_tex: None,
             webcam_bubble_float: false,
+            webcam_bubble_excluded: false,
             ffmpeg_downloading: false,
             cached_ffmpeg_version: None,
             ffmpeg_checked_path: String::new(),
@@ -723,6 +725,9 @@ impl CaptureApp {
                                 .clicked()
                         {
                             self.webcam_bubble_float = !self.webcam_bubble_float;
+                            if !self.webcam_bubble_float {
+                                self.webcam_bubble_excluded = false;
+                            }
                         }
                         if ant_danger_button(ui, &tokens, "Dừng & Lưu", Vec2::new(92.0, 30.0))
                             .clicked()
@@ -1078,6 +1083,7 @@ impl CaptureApp {
         }
         self.webcam_preview_tex = None;
         self.webcam_bubble_float = false;
+        self.webcam_bubble_excluded = false;
     }
 
     fn toggle_webcam_preview(&mut self, ctx: &egui::Context) {
@@ -1530,9 +1536,6 @@ impl CaptureApp {
                             self.last_record_stats = recorder::RecordStats::default();
                             self.last_recorded_video = None;
                             let out_display = handle.output.display().to_string();
-                            if handle.has_webcam {
-                                self.webcam_bubble_float = true;
-                            }
                             self.recorder = Some(handle);
                             self.platform.set_recording_state(true, false);
                             if self.auto_collapse_on_record && !self.compact_bar {
@@ -1555,6 +1558,7 @@ impl CaptureApp {
                     if self.webcam_preview.is_none() {
                         self.webcam_preview_tex = None;
                         self.webcam_bubble_float = false;
+                        self.webcam_bubble_excluded = false;
                     }
                     match res {
                         Ok(path) => {
@@ -2147,6 +2151,9 @@ impl CaptureApp {
                         .clicked()
                     {
                         self.webcam_bubble_float = !self.webcam_bubble_float;
+                        if !self.webcam_bubble_float {
+                            self.webcam_bubble_excluded = false;
+                        }
                     }
                 });
             });
@@ -2532,11 +2539,16 @@ impl CaptureApp {
                             if ui.button(preview_label).clicked() {
                                 self.toggle_webcam_preview(&ctx);
                             }
-                            if self.webcam_preview.is_some() {
-                                ui.checkbox(
-                                    &mut self.webcam_bubble_float,
-                                    "Mở bong bóng nổi trên màn hình",
-                                );
+                            if self.webcam_preview.is_some()
+                                && ui
+                                    .checkbox(
+                                        &mut self.webcam_bubble_float,
+                                        "Mở bong bóng nổi trên màn hình",
+                                    )
+                                    .changed()
+                                && !self.webcam_bubble_float
+                            {
+                                self.webcam_bubble_excluded = false;
                             }
                         });
                     }
@@ -4669,7 +4681,14 @@ impl eframe::App for CaptureApp {
             );
             if !keep_open {
                 self.webcam_bubble_float = false;
+                self.webcam_bubble_excluded = false;
+            } else if !self.webcam_bubble_excluded
+                && crate::platform::exclude_window_by_title("Webcam Preview — PhuDong")
+            {
+                self.webcam_bubble_excluded = true;
             }
+        } else if !self.webcam_bubble_float {
+            self.webcam_bubble_excluded = false;
         }
         if self.compact_bar {
             if self.compact_bar_settle > 0 {

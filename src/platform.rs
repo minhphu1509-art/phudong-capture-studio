@@ -111,6 +111,29 @@ pub fn exclude_window_from_capture(hwnd: isize) {
 pub fn exclude_window_from_capture(_hwnd: isize) {}
 
 #[cfg(target_os = "windows")]
+pub fn exclude_window_by_title(title: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+    use windows::core::PCWSTR;
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(None, PCWSTR(wide.as_ptr()))
+            && !hwnd.0.is_null()
+        {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn exclude_window_by_title(_title: &str) -> bool {
+    true
+}
+
+#[cfg(target_os = "windows")]
 mod inner {
     use super::{AppCommand, HotkeyBindings};
     use global_hotkey::{
